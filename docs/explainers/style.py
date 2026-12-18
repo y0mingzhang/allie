@@ -1,4 +1,4 @@
-"""Allie's visual identity, shared by every explainer video and figure.
+"""Allie's visual identity, shared by every explainer video and by DETAILS' figures. The README's use PAGE and PAGE_DARK.
 
 The look is the green-and-buff vinyl tournament board with a chess clock's brass on it: flat fills,
 square corners, a strict grid. No gradients, glows, shadows, rounded cards or neon. Importing this
@@ -7,7 +7,8 @@ file needs neither manim nor matplotlib. From a sibling folder:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import style as S
 
-Surfaces and ink (BOARD theme, the default everywhere; SHEET is the same system for print and PDF)
+Surfaces and ink (BOARD theme, the default; SHEET is the same system for print and PDF; PAGE and PAGE_DARK lie on GitHub's light and
+dark pages, cat blue, orange, aqua: all pairs pass validate_palette.js on their grounds, CVD 12.6 and 12.8)
     GROUND          what everything sits on
     PANEL           raised blocks, unlit cells, bar tracks
     RULE            axes, gridlines, hairlines
@@ -99,6 +100,33 @@ SHEET = Theme(
     dense="#6F8076",
     seq=("#C9A93A", "#A87F08", "#7E5F06", "#574204"),
     div=("#2686CB", "#6F8076", "#AF2C1F"),
+)
+
+PAGE = Theme(
+    ground="#FFFFFF",
+    panel="#F6F6F6",
+    rule="#E7E7E7",
+    ink="#191919",
+    ink2="#666666",
+    muted="#666666",
+    hilite="#84B9F3",
+    cat=("#257DE0", "#F47230", "#00B894"),
+    dense="#666666",
+    seq=("#CCE3FD", "#84B9F3", "#338CED", "#1B64BE"),
+    div=("#257DE0", "#EFEFEF", "#EC4647"),
+)
+PAGE_DARK = Theme(
+    ground="#0D1117",
+    panel="#191F28",
+    rule="#2A313A",
+    ink="#EFEFEF",
+    ink2="#9C9C9C",
+    muted="#9C9C9C",
+    hilite="#1B64BE",
+    cat=("#338CED", "#E76624", "#00A888"),
+    dense="#9C9C9C",
+    seq=("#0E3D7E", "#1B64BE", "#338CED", "#84B9F3"),
+    div=("#338CED", "#383838", "#EB6263"),
 )
 
 GROUND, PANEL, RULE = BOARD.ground, BOARD.panel, BOARD.rule

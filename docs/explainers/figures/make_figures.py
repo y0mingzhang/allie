@@ -26,6 +26,7 @@ BUDGETS = "1e17", "3e17", "1e18"
 FORMATS = "bullet", "blitz", "rapid", "classical"
 BANDS = "<1400", "1400-2000", "2000-2400", ">=2400"
 RATINGS = range(800, 2601, 200)
+MIDDLES = [b + 100 for b in RATINGS]
 MAIA = {"maia3-5m": "Maia-3 5M", "maia3-23m": "Maia-3 23M", "maia3-79m": "Maia-3 79M"}
 ANN, V21 = "ann-all-p05-t1907", "allie-2.1"  # the released Allie 2.0's and Allie 2.1's run names
 BIG = "bigfix-24x1536d75m4shipv2-s16-24x1536-c8s200f0v4-s42"  # Allie 2.0's big run
@@ -181,6 +182,10 @@ def collect():
         original=[flops, orig.mean(), boot(ix, np.asarray(orig - named["Maia-3 79M"][0][ix], float))],
     )  # fmt: skip
 
+    blitz = {k: [m["gflops"], m["views"]["all"]["loss"]["pooled"][0]]
+             for k, m in jload(X / "cm10/maia22/numbers.json")["models"].items() if "alone" not in k}  # fmt: skip
+    front = jload(X / "cm10/frontpage/match/out.json")["cells"]
+
     sl = agg["slices"]
     versatility = dict(
         format={f: triple(sl["format"][f]["d_ce_maia3-79m"]) for f in FORMATS},
@@ -251,6 +256,8 @@ def collect():
 
     data = dict(
         runs=runs, sweep=sweep, cm=cm, flops_rate=flops_rate, law=law, training=dict(v20=t20, v21=t21), cells=cells, pareto=pareto,
+        blitz=blitz, match={k: {m: v[0] for m, v in c["match"].items()} for k, c in front.items()},
+        strength={k: {q: {m.removesuffix(" as played"): v for m, v in c[q].items()} for q in ("accuracy", "blunders")} for k, c in front.items()},
         protocol=protocol, versatility=versatility, rating=rating,
         calibrated=dict(positions=sum(c["n"] for c in plot.values()), outside=outside, models=calib),
     )  # fmt: skip
@@ -330,15 +337,15 @@ def signed(v, nd=3):
     return f"{v:+.{nd}f}".replace("-", "−")
 
 
-def save(fig, name):
-    """Warn about text outside the canvas, below 13 pt or over other text, then write the PNG."""
+def save(fig, name, small=13):
+    """Warn about text outside the canvas, below `small` pt or over other text, then write the PNG."""
     fig.canvas.draw()
     r, box = fig.canvas.get_renderer(), fig.bbox
     items = [(t, Text.get_window_extent(t, r)) for t in fig.findobj(Text) if t.get_visible() and t.get_text().strip()]
     for i, (t, b) in enumerate(items):
         if b.x0 < 0 or b.y0 < 0 or b.x1 > box.x1 or b.y1 > box.y1:
             print(f"  {name}: clipped {t.get_text()!r}")
-        if t.get_fontsize() < 13:
+        if t.get_fontsize() < small:
             print(f"  {name}: small {t.get_text()!r}")
         for u, c in items[:i]:
             if b.overlaps(c):
@@ -601,6 +608,129 @@ def cells(d):
     save(fig, "cells")
 
 
+def page(draw):
+    """One of the README's figures: NAME.png for GitHub's light page, NAME-dark.png for its dark one. Blue: Allie 2.2 and 2.2S, orange:
+    earlier Allies, aqua: Maia-3, ink: humans."""
+
+    def both(d):
+        for theme, end in ((S.PAGE, ""), (S.PAGE_DARK, "-dark")):
+            with plt.rc_context():
+                S.use_mpl(theme)
+                save(draw(d, theme), draw.__name__ + end, small=11.5)
+
+    both.__name__ = draw.__name__
+    return both
+
+
+def opening(theme, title, sub, h, below=0.0, **grid):
+    """A README figure with its title, what it shows, and axes that start `below` inches under them."""
+    w = 8.4
+    fig = plt.figure(figsize=(w, h))
+    fig.text(0.12 / w, 1 - 0.12 / h, title, size=15.5, weight="semibold", va="top")
+    fig.text(0.12 / w, 1 - 0.45 / h, sub, size=12, color=theme.ink2, va="top", linespacing=1.3)
+    top = 1 - (0.96 + below) / h
+    axes = fig.subplots(**grid, squeeze=False, gridspec_kw=dict(left=0.62 / w, right=1 - 0.15 / w, bottom=0.6 / h, top=top, wspace=0.09, hspace=0.16))  # fmt: skip
+    for ax in axes.flat:
+        ax.tick_params(length=0, labelsize=12, pad=5)
+        ax.spines["left"].set_visible(False)
+        ax.xaxis.grid(False)
+    return fig, axes
+
+
+def key(fig, theme, y, names):
+    """A legend in a row, y inches under the top: (name, colour, line style, marker)."""
+    w, h = fig.get_size_inches()
+    x = 0.14
+    for name, color, ls, marker in names:
+        fig.add_artist(plt.Line2D([x / w, (x + 0.34) / w], [1 - y / h] * 2, color=color, ls=ls, lw=2.2))
+        fig.add_artist(plt.Line2D([(x + 0.17) / w], [1 - y / h], color=color, marker=marker, ms=7))
+        t = fig.text((x + 0.42) / w, 1 - y / h, name, size=12, va="center", color=theme.ink)
+        x = t.get_window_extent(fig.canvas.get_renderer()).x1 / fig.dpi + 0.28
+
+
+@page
+def compute(d, theme):
+    """Loss against compute per move on the blitz benchmark."""
+    p, (new, old, maia) = d["blitz"], theme.cat
+    fig, ((ax,),) = opening(
+        theme, "Loss against compute per move", "80,000 blitz positions. Lower is better; the axis starts at 1.135. Compute is counted, not timed.", 4.5,
+        nrows=1, ncols=1,
+    )  # fmt: skip
+    ax.plot(*zip(*(p[k] for k in MAIA.values())), color=maia, lw=2, zorder=3)
+    ax.plot(*zip(*(p[k] for k in ("Allie 2.2", "Allie 2.2S, light", "Allie 2.2S"))), color=new, lw=2, zorder=3)
+    for k, (x, y) in p.items():
+        color = maia if k in MAIA.values() else new if k.startswith("Allie 2.2") else old
+        dot(ax, x, y, color, size=10, ring=theme.ground)
+        beside = k in MAIA.values() or k in ("Allie 2.0", "Allie 2.1")
+        dx, dy, ha = (10, 5 * (color == maia), "left") if beside else (0, -17, "center")
+        name = {"Allie 2.2S, light": "2.2S, lighter search"}.get(k, k)
+        say(ax, x, y, name, dx, dy, ha, theme.ink, 12.5, "semibold" if k in ("Allie 2.2", "Allie 2.2S") else "medium")
+    ax.set_xscale("log")
+    ax.set(xlim=(0.28, 70), ylim=(1.135, 1.305))
+    xticks(ax, [0.5, 1, 2, 5, 10, 20, 50])
+    yticks(ax, [1.16, 1.20, 1.24, 1.28])
+    ax.set_xlabel("GFLOPs a move, log scale", size=12, labelpad=5)
+    return fig
+
+
+def ratings(axes):
+    for f, ax in zip(FORMATS, axes[0]):
+        ax.set_title(f.capitalize(), loc="left", size=13, weight="semibold", pad=7)
+    for ax in axes.flat:
+        ax.set_xlim(760, 2840)
+        ax.set_xticks((1000, 1800, 2600), ("1000", "1800", "2600") if ax in axes[-1] else ("",) * 3)
+    fig = axes[0, 0].figure
+    side = dict(size=12, ha="center", va="bottom", color=axes[0, 0].xaxis.label.get_color())
+    fig.text(0.5, 0.1 / fig.get_figheight(), "Player's Lichess rating, bands of 200", **side)
+
+
+@page
+def match(d, theme):
+    """How often each model's likeliest move is the human's, by time control and rating."""
+    new, old, maia = theme.cat
+    fig, axes = opening(
+        theme, "How often the top move is the move played", "July and September 2026 games, 6,000 to 10,000 positions a dot. Maia-3 is trained on blitz only.", 4.3, 0.46,
+        nrows=1, ncols=4, sharey=True,
+    )  # fmt: skip
+    lines = ("Maia-3 79M", maia, "D"), ("2.1", old, "s"), ("2.2", theme.hilite, "o"), ("2.2S", new, "o")
+    key(fig, theme, 0.92, [(k if k in MAIA.values() else f"Allie {k}", c, "-", m) for k, c, m in reversed(lines)])
+    for f, ax in zip(FORMATS, axes[0]):
+        for k, c, m in lines:
+            if f == "blitz" or k != "Maia-3 79M":
+                y = [d["match"][f"{f}/{b}"][k] for b in RATINGS]
+                ax.plot(MIDDLES, y, color=c, lw=2, marker=m, ms=5, mec=theme.ground, mew=0.8, zorder=4)
+    axes[0, 0].set_ylim(48, 69)
+    axes[0, 0].set_yticks(range(50, 69, 5), [f"{y}%" for y in range(50, 69, 5)])
+    ratings(axes)
+    return fig
+
+
+@page
+def strength(d, theme):
+    """Move quality against rating: humans, the bot, and the model without search."""
+    new = theme.cat[0]
+    fig, axes = opening(
+        theme, "Move quality at each rating: humans and Allie 2.2S", "The same games, each move judged by Stockfish. Grey bands: 95% intervals of the humans' averages.", 5.9, 0.46,
+        nrows=2, ncols=4, sharey="row",
+    )  # fmt: skip
+    key(fig, theme, 0.92, [("Humans", theme.ink, "-", ""), ("Allie 2.2S, as it plays", new, "", "o"),
+                           ("Allie 2.2, no search", theme.hilite, (0, (3, 2)), "")])  # fmt: skip
+    for row, what in zip(axes, ("accuracy", "blunders")):
+        for f, ax in zip(FORMATS, row):
+            cells = [d["strength"][f"{f}/{b}"][what] for b in RATINGS]
+            (y, e), (plain, _), (bot, _) = (np.array([c[k] for c in cells]).T for k in ("humans", "2.2", "2.2S"))
+            ax.fill_between(MIDDLES, y - 1.96 * e, y + 1.96 * e, color=theme.ink, alpha=0.15, lw=0, zorder=2)
+            ax.plot(MIDDLES, plain, color=theme.hilite, lw=2.2, ls=(0, (3, 2)), zorder=3)
+            ax.plot(MIDDLES, y, color=theme.ink, lw=1.8, zorder=4)
+            ax.plot(MIDDLES, bot, "o", color=new, ms=6.5, mec=theme.ground, mew=1, zorder=5)
+    axes[0, 0].set_yticks(range(84, 97, 4), [f"{y}%" for y in range(84, 97, 4)])
+    axes[1, 0].set_yticks(range(0, 13, 4), [f"{y}%" for y in range(0, 13, 4)])
+    for ax, what, y in zip(axes[:, 0], ("Accuracy", "Blunder rate"), (0.9, 0.12)):
+        ax.text(0.04, y, what, transform=ax.transAxes, va="center", size=12.5)
+    ratings(axes)
+    return fig
+
+
 def pareto(d):
     """Loss against compute per move: Maia-3's sizes, the Allie releases, and what search adds."""
     p = d["pareto"]
@@ -821,8 +951,8 @@ def calibrated_gaps(d):
     save(fig, "calibrated-gaps")
 
 
-FIGS = {f.__name__.replace("_", "-"): f for f in (model, sweep, frontier, optimal, training, cells, pareto, protocol,
-                                                   versatility, rating, calibrated, calibrated_gaps)}  # fmt: skip
+FIGS = {f.__name__.replace("_", "-"): f for f in (model, sweep, frontier, optimal, training, cells, compute, match, strength, pareto,
+                                                   protocol, versatility, rating, calibrated, calibrated_gaps)}  # fmt: skip
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
