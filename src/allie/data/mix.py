@@ -22,9 +22,12 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from multiprocessing import shared_memory
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
@@ -199,7 +202,7 @@ class Games:
         self.rated, self.leak = get("rated_prefix"), get("val_leak")
         bot = lambda k: pc.equal(table.column(k), "BOT").fill_null(False).to_numpy(zero_copy_only=False)
         self.wbot, self.bbot = bot("white_title"), bot("black_title")
-        self.n = len(self.welo)
+        self.n, self.date = len(self.welo), None
         digits = lambda e: np.stack([e // 1000 % 10, e // 100 % 10, e // 10 % 10, e % 10], 1).astype(np.int16)
         self.head = np.concatenate(
             [
@@ -236,8 +239,10 @@ class Games:
     def feats(self, i, size, drop=True):
         """Raw seconds at the position predicting each move, -1 = none: the mover's time left,
         the opponent's time left, and the mover's think time on their previous move (from the
-        fifth ply; the first move of each side does not tick the clock)."""
-        out = np.full((size, 3), -1, np.int32)
+        fifth ply; the first move of each side does not tick the clock). With a date, then the date at every position."""
+        out = np.full((size, 3 if self.date is None else 4), -1, np.int32)
+        if self.date is not None:
+            out[:, 3] = self.date
         moves = self.off[i + 1] - self.off[i]
         c = self.cval[self.coff[i] : self.coff[i + 1]].astype(np.int64)
         if len(c) == moves and self.base[i] >= 0 and not (drop and self.dropped[i]):
@@ -352,7 +357,7 @@ def table(name):
 
 
 COOL = re.compile(r"cool(\d+)(?:\(([^()]+)\))?:(.+)")
-RECENT = re.compile(r"recent(\d+)\((\d{4}-\d{2})(?:,p=([0-9.]+))?\):(.+)")
+RECENT = re.compile(r"recent(\d+)\((\d{4}-\d{2})(?:,p=([0-9.]+)|(,held))?\):(.+)")
 
 
 def cool(name):
@@ -367,42 +372,42 @@ def cool(name):
 
 
 def recent(name):
-    """recentNN(YYYY-MM[,p=P]):POLICY as (NN / 100, YYYY-MM, P, POLICY), P = 1 without p; None if not a recent-tail
-    name. The tail keeps POLICY's weights and bucket caps throughout, so each bucket's (each Lichess format x Elo
+    """recentNN(YYYY-MM[,p=P|,held]):POLICY as (NN / 100, YYYY-MM, P, held, POLICY), P = 1 without p; None if not a
+    recent-tail name. The tail keeps POLICY's weights and bucket caps throughout, so each bucket's (each Lichess format x Elo
     cell's, each external store's) probability per game draw is POLICY's; its accepted games and packed tokens follow
     only as far as its recent and older games agree in acceptance (val_leak, per-game weights of non-table policies)
     and length. From NN% of training on, a Lichess bucket's draws come from its months from YYYY-MM on with probability
     P and from its older months otherwise (P = 1: recent months only), each group's months at their old relative
     weights; buckets lacking either group draw as before. A bucket of R passes whose recent games are a fraction f of
     it gives them R (1 - T + T P / f) expected passes over a tail of length T: the table's cap bounds R, not this
-    (analysis/recent_share.py)."""
+    (analysis/recent_share.py). held (tables of the run's own length): a bucket's recent games are instead its newest up
+    to YYYY-MM, as many as the tail draws (scarce buckets' go back years, none comes twice), and held out till then."""
     m = RECENT.fullmatch(name)
     if not m:
         assert not name.startswith("recent"), name
         return None
     start, p = int(m[1]) / 100, float(m[3] or 1)
-    assert 0 < start < 1 and 0 < p <= 1, name
-    assert not m[4].startswith(("cool", "recent")), name
-    return start, m[2], p, m[4]
+    assert 0 < start < 1 and 0 < p <= 1 and not m[5].startswith("recent"), name
+    return start, m[2], p, bool(m[4]), m[5]
 
 
 def tail(policy):
-    """A sampler policy's recent tail (start, since, p), None without one: the recentNN prefix of its first '+' part
+    """A sampler policy's recent tail (start, since, p, held), None without one: the recentNN prefix of its first '+' part
     (refused on the others)."""
     first, *rest = policy.split("+")
     assert not any(k.startswith("recent") for k in rest), policy
     r = recent(first)
-    return r and r[:3]
+    return r and r[:-1]
 
 
 def until(name, frac):
     """name as it samples before training progress frac: its phase switches at or after frac removed."""
     out = []
     for k in name.split("+"):
+        if (r := recent(k)) and r[0] >= frac and not r[3]:
+            k = r[-1]
         if (c := cool(k)) and c[0] >= frac:
             k = c[1] or "control"
-        elif (r := recent(k)) and r[0] >= frac:
-            k = r[-1]
         out.append(k)
     return "+".join(out)
 
@@ -415,7 +420,7 @@ def same_until(a, b, frac):
 
 def resolve(name):
     """A policy name: POLICIES key, table:NAME, coolNN[(BEFORE)]:AFTER (BEFORE, control by default, until NN% of
-    training, then AFTER) or recentNN(YYYY-MM[,p=P]):POLICY (POLICY's weights; the tail is the sampler's)."""
+    training, then AFTER) or recentNN(YYYY-MM[,p=P|,held]):POLICY (POLICY's weights; the tail is the sampler's)."""
     if c := cool(name):
         start, before, after = c
         return cooldown(resolve(after), start, resolve(before) if before else control)
@@ -425,8 +430,8 @@ def resolve(name):
 
 
 def marks(name):
-    c = cool(name) or recent(name)
-    return (0.0, c[0]) if c else (0.0,)
+    r = recent(name)
+    return 0.0, *(x[0] for x in (cool(r[-1] if r else name), r) if x)
 
 
 def phase(policy, p):
@@ -472,11 +477,18 @@ class Grid:
 LOCAL = pafs.LocalFileSystem()
 
 
-def read(path, cols):
-    """One shard's columns. Opening the file directly skips read_table's per-call filesystem
-    resolution and dataset discovery, which dominate the sampler once pools span many shards."""
+def read(path, cols, rows=None):
+    """One shard's columns, or (rows given) its first games', at least that many, decoding little more. Opening the
+    file directly skips read_table's per-call filesystem resolution and dataset discovery, which dominate the
+    sampler once pools span many shards."""
     with LOCAL.open_input_file(str(path)) as f:
-        return pq.ParquetFile(f).read(columns=cols)
+        file, out = pq.ParquetFile(f), []
+        if rows is None or 2 * rows > file.metadata.num_rows:
+            return file.read(columns=cols)
+        for b in file.iter_batches(rows, columns=cols):
+            out.append(b)
+            if sum(map(len, out)) >= rows:
+                return pa.Table.from_batches(out)
 
 
 def month(path):
@@ -500,19 +512,27 @@ def masked(spec):
 
 
 class Shard:
-    """The resident shard of one bucket plus its policy outputs for the current phase. Games whose
-    token_hash is in drop are never accepted, like validation leaks."""
+    """The resident shard of one bucket (its first rows games, if given) plus its policy outputs for the current
+    phase. Games whose token_hash is in drop are never accepted, like validation leaks. dates: the games' is their
+    months since 2017-01, -1 from external stores. match: nor are Lichess games between bots, and no game trains without
+    its clocks."""
 
-    def __init__(self, path, aux=False, feats=False, drop=None):
+    def __init__(self, path, aux=False, feats=False, drop=None, rows=None, dates=False, match=False):
         cols = COLUMNS + CLOCK_COLUMNS * (aux or feats) + AUX_COLUMNS * aux
         cols += ["token_hash"] * (drop is not None and not (aux or feats))
-        t = read(path, cols)
+        t = read(path, cols, rows)
         self.path, self.g, self.phase = path, Games(t, aux=aux, feats=feats), None
         if drop is not None:
             self.g.leak = self.g.leak | np.isin(t.column("token_hash").to_numpy(), drop)
         self.g.code = int(Path(path).parent.name[1:])
         self.g.src = self.g.code // 100000  # 0 lichess, else ext source
+        if match:
+            self.g.leak = self.g.leak | (self.g.wbot & self.g.bbot & (self.g.src == 0))
+            self.g.dropped = np.zeros(self.g.n, bool)
         self.g.month = month(path)
+        if dates:
+            y, _, m = self.g.month.partition("-")
+            self.g.date = int(y) * 12 + int(m) - 2017 * 12 - 1 if m.isdigit() else -1
 
     def policy(self, fn, ph):
         if self.phase != ph:
@@ -542,10 +562,13 @@ class Sampler:
         months=None,
         row=ROW,
         exclusions=None,
+        split=False,
+        dates=False,
+        match=False,
     ):
         self.init = {k: v for k, v in locals().items() if k != "self"}  # to rebuild elsewhere
         self.aux, self.last, self.row = aux, {}, row
-        self.feats = feats
+        self.feats, self.dates, self.match = feats, dates, match
         self.channels = ["tokens", "mask"] + ["time", "wdl"] * aux + ["feat"] * feats
         self.policy, self.fn, self.total_rows, self.chunk = (
             policy,
@@ -554,6 +577,9 @@ class Sampler:
             chunk,
         )
         self.tail = tail(policy)
+        # split: every rank replays one sequence of chunk draws and builds its rows from every world-th chunk alone;
+        # off, every rank builds every rank's rows and keeps its own
+        self.own, self.chunks, self.planned = split, 0, None
         months = (
             sorted(months)
             if months
@@ -567,6 +593,13 @@ class Sampler:
             history and json.loads(Path(history).read_text())["counts"],
             exclusions,
         )
+        # split: the part of the run in a chunk, by which all ranks enter a policy's later phase at the same one
+        self.part = 0.0
+        if split and len(marks(policy)) > 1:
+            t = recipe(re.search(r"table:([\w-]+)", policy)[1])  # the first phase's
+            w = np.array([t["weights"].get(str(c), 0) for c in self.codes])
+            drawn = t["summary"]["drawn_tokens"] if "summary" in t else t["training_tokens"]
+            self.part = chunk * drawn / (self.games @ w) / (self.total_rows * row)
         self.rng = np.random.default_rng(seed)
         self.cursor = {}  # code -> [epoch seed, shard position, row position]
         self.seen = 0
@@ -606,13 +639,21 @@ class Sampler:
                 self.units.setdefault(b["code"], []).append((str(Path(m) / s), rows))
                 left -= rows
         self.codes = sorted(self.units)
+        self.rows = {p: n for shards in self.units.values() for p, n in shards}
         self.split = {}  # Lichess bucket -> (recent shards, older shards) its tail draws come from
         for c, shards in self.units.items() if self.tail else ():
-            since = self.tail[1]
-            parts = (
-                [u for u in shards if month(u[0]) >= since],
-                [u for u in shards if month(u[0]) < since],
-            )
+            start, since, _, held = self.tail
+            new = {u for u in shards if month(u[0]) >= since}
+            if held:
+                size = sum(n for _, n in shards)
+                need, new = (1 - start) * np.max(self.fn(Grid(c), start)[0], initial=0) * size, set()
+                for u in sorted(shards, key=lambda u: month(u[0]), reverse=True):
+                    if need > 0 and month(u[0]) <= since:
+                        need -= u[1]
+                        new.add(u)
+                if 2 * sum(n for _, n in new) > size:  # too few would be left till then
+                    continue
+            parts = [u for u in shards if u in new], [u for u in shards if u not in new]
             if c // 100000 == 0 and all(parts):
                 self.split[c] = parts
         self.games = np.array([games[c] for c in self.codes], float)
@@ -621,6 +662,7 @@ class Sampler:
         self.resident, self.weights_phase = {}, None  # code -> Shard
         self.preload, self.ahead = {}, {}  # path -> Shard / future, read ahead of use
         self.ex = getattr(self, "ex", None)
+        self.perms = {}  # cursor key -> (epoch seed, its shard order)
 
     def _weights(self, p):
         ph = phase(self.policy, p)
@@ -632,12 +674,16 @@ class Sampler:
 
     def _pools(self, k, count, rng):
         """(cursor key, shards, draws) of the pools bucket k's next `count` draws come from: its shards, or in the
-        tail its recent and its older months' (a binomial split of the draws at the tail's recent fraction)."""
+        tail its recent and its older months' (a binomial split of the draws at the tail's recent fraction), before it
+        the older ones' if the recent are held."""
         code = self.codes[k]
-        if self.tail and self.weights_phase >= self.tail[0] and code in self.split:
+        if code in self.split:
             recent, old = self.split[code]
-            n = int(rng.binomial(count, self.tail[2]))
-            return [((code, "recent"), recent, n), ((code, "old"), old, count - n)]
+            if self.weights_phase >= self.tail[0]:
+                n = int(rng.binomial(count, self.tail[2]))
+                return [((code, "recent"), recent, n), ((code, "old"), old, count - n)]
+            if self.tail[3]:
+                return [(code, old, count)]
         return [(code, self.units[code], count)]
 
     def _take(self, key, shards, count, rng, cursor):
@@ -645,7 +691,11 @@ class Sampler:
         pieces = []
         while count:
             cur = cursor.setdefault(key, [int(rng.integers(2**63)), 0, 0])
-            path, rows = shards[np.random.default_rng(cur[0]).permutation(len(shards))[cur[1]]]
+            seed, order = self.perms.get(key, (None, None))
+            if seed != cur[0]:
+                order = np.random.default_rng(cur[0]).permutation(len(shards))
+                self.perms[key] = cur[0], order
+            path, rows = shards[order[cur[1]]]
             t = min(count, rows - cur[2])
             pieces.append((path, rows, np.arange(cur[2], cur[2] + t)))
             cur[2] += t
@@ -685,7 +735,7 @@ class Sampler:
 
     def _new(self, path):
         drop = self.drop.get(str(Path(path).parents[2]))
-        return Shard(path, self.aux, self.feats, drop)
+        return Shard(path, self.aux, self.feats, drop, self.rows[path], self.dates, self.match)
 
     def _warm(self):
         """Read the shards the next chunk opens in parallel, reusing reads started ahead of it."""
@@ -699,17 +749,38 @@ class Sampler:
             self.resident[code] = self.preload.pop(path, None) or self._new(path)
         return self.resident[code]
 
-    def _accepted(self, p):
+    def _plan(self, rank, world):
+        """split: this rank's next chunk as (its number, pieces, reads of its shards), past the other ranks' chunks.
+        Acceptance and order are the chunk's own rng's, so no rank needs the others' shards to follow the sequence."""
+        self.before = self._at()
+        while True:
+            self._weights(self.chunks * self.part)
+            chunk = list(self._chunk(self.rng, self.cursor))
+            self.chunks += 1
+            if self.chunks % world == rank:
+                break
+        have = {c: s.path for c, s in self.resident.items()}
+        need = {path for k, pieces in chunk for path, *_ in pieces if have.get(self.codes[k]) != path}
+        return self.chunks, chunk, self._load(need)
+
+    def _accepted(self, p, rank=0, world=1):
         """One chunk of candidate draws, returned as accepted tokenized games in random order."""
-        ph = self._weights(p)
-        self._warm()
-        out = []
-        for k, pieces in self._chunk(self.rng, self.cursor):
+        if self.own:
+            n, chunk, reads = self.planned or self._plan(rank, world)
+            p = (n - 1) * self.part
+            self.preload = {q: f.result() for q, f in reads.items()}
+            rng = np.random.default_rng((self.init["seed"], n))
+        else:
+            self._weights(p)
+            self._warm()
+            chunk, rng = self._chunk(self.rng, self.cursor), self.rng
+        ph, out = self._weights(p), []
+        for k, pieces in chunk:
             for path, rows, idx in pieces:
                 shard = self._shard(k, path)
                 assert rows <= shard.g.n, (path, rows, shard.g.n)
                 shard.policy(self.fn, ph)
-                ok = idx[self.rng.random(len(idx)) * self.caps[k] < shard.w[idx]]
+                ok = idx[rng.random(len(idx)) * self.caps[k] < shard.w[idx]]
                 for i in ok:
                     game = shard.g.tokens(i, shard.mw[i], shard.mb[i])
                     if self.aux:
@@ -718,18 +789,21 @@ class Sampler:
                         game += (shard.g.feats(i, len(game[0])),)
                     out.append(game)
         assert not self.preload, "warm-up replay diverged from the draws"
-        out = [out[i] for i in self.rng.permutation(len(out))]
-        # start reading the chunk after this one; a hint only, its own replay decides what is used
-        self.ahead = self._load(self._paths())
+        out = [out[i] for i in rng.permutation(len(out))]
+        # start reading the chunk after this one; unsplit a hint only, its own replay decides what is used
+        if self.own:
+            self.planned = self._plan(rank, world)
+        else:
+            self.ahead = self._load(self._paths())
         return out
 
     def batch(self, n, rank=0, world=1):
         cols = [[] for _ in self.channels]
-        for r in range(n * world):
+        for r in range(n if self.own else n * world):
             parts, size = [[] for _ in cols], 0
             while size < self.row:
                 if not self.pool:
-                    self.pool = self._accepted((self.seen + r) / self.total_rows)
+                    self.pool = self._accepted((self.seen + r) / self.total_rows, rank, world)
                 game = self.pool.pop()
                 for p, x in zip(parts, game):
                     p.append(x[:ROW])
@@ -738,18 +812,17 @@ class Sampler:
                 col.append(np.concatenate(p)[: self.row])
         rows, *rest = (np.stack(c) for c in cols)
         self.seen += n * world
-        part = slice(rank * n, (rank + 1) * n)
+        part = slice(None) if self.own else slice(rank * n, (rank + 1) * n)
         self.last = {k: v[part] for k, v in zip(self.channels[1:], rest)}
         return rows[part]
 
+    def _at(self):
+        at = dict(rng=copy.deepcopy(self.rng.bit_generator.state), cursor=copy.deepcopy(self.cursor))
+        return at | (dict(chunks=self.chunks) if self.own else {})
+
     def snapshot(self):
         """Cheap copy of the mutable state; state_dict serializes it."""
-        return dict(
-            rng=copy.deepcopy(self.rng.bit_generator.state),
-            cursor=copy.deepcopy(self.cursor),
-            seen=self.seen,
-            pool=list(self.pool),
-        )
+        return (self.before if self.planned else self._at()) | dict(seen=self.seen, pool=list(self.pool))
 
     def state_dict(self, snap=None):
         snap = snap or self.snapshot()
@@ -763,6 +836,7 @@ class Sampler:
             cursor=snap["cursor"],
             seen=snap["seen"],
             row=self.row,
+            **(dict(chunks=snap["chunks"]) if self.own else {}),
             **({"exclusions": self.exclusions} if self.exclusions else {}),
             pool_lens=[len(g[0]) for g in pool],
             **{f"pool_{k}": np.concatenate([g[j] for g in pool] or [[]]).tolist() for j, k in enumerate(self.channels)},
@@ -773,6 +847,8 @@ class Sampler:
             raise ValueError("Checkpoint mixing policy differs")
         if state.get("row", ROW) != self.row:
             raise ValueError("Checkpoint row length differs")
+        if ("chunks" in state) != self.own:
+            raise ValueError("Checkpoint sampler split differs")
         if state.get("exclusions", {}) != self.exclusions:
             raise ValueError("Checkpoint exclusions differ")
         self._index(
@@ -783,15 +859,52 @@ class Sampler:
         )  # resume on the checkpoint's own pool
         self.rng.bit_generator.state = state["rng"]
         self.cursor, self.seen = copy.deepcopy(state["cursor"]), state["seen"]
+        self.chunks, self.planned = state.get("chunks", 0), None
         cut = np.cumsum(state["pool_lens"])[:-1]
         chans = [np.split(np.array(state[f"pool_{k}"], POOL[k]), cut) for k in self.channels]
         self.pool = list(zip(*chans)) if state["pool_lens"] else []
 
 
-def _produce(init, state, args, keep, q, req, ans, parent):
+def tree(fn, x):
+    """x with fn of its arrays (and Refs), in lists, tuples and dicts."""
+    if isinstance(x, dict):
+        return {k: tree(fn, v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return type(x)(tree(fn, v) for v in x)
+    return fn(x) if isinstance(x, (np.ndarray, Ref)) else x
+
+
+@dataclass
+class Ref:
+    """An array in shared memory."""
+
+    at: int
+    shape: tuple
+    dtype: np.dtype
+
+    def array(self, buf):
+        return np.ndarray(self.shape, self.dtype, buf, self.at)
+
+
+def store(x, buf, at, end):
+    """x, its arrays copied into buf[at:end], as Refs."""
+
+    def put(v):
+        nonlocal at
+        ref = Ref(at, v.shape, v.dtype)
+        at += -(-v.nbytes // 64) * 64
+        assert at <= end, "a batch larger than its slot"
+        ref.array(buf)[...] = v
+        return ref
+
+    return tree(put, x)
+
+
+def _produce(init, state, args, keep, q, req, ans, parent, hook, space):
     """Child process: rebuild the sampler at `state`, stream numbered batches, and answer
-    state requests for any recently produced batch number. Dies with its parent: a rank killed by a
-    signal (OOM, torchrun) cannot clean up, and an orphaned worker would keep its sampler state
+    state requests for any recently produced batch number. hook, space: from the second batch on, what
+    Prefetch.prepare's function makes of each, in shared memory as it frees up. Dies with its parent: a rank
+    killed by a signal (OOM, torchrun) cannot clean up, and an orphaned worker would keep its sampler state
     (gigabytes) inside the job's memory cgroup."""
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -800,6 +913,8 @@ def _produce(init, state, args, keep, q, req, ans, parent):
             raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
         if os.getppid() != parent:  # the parent died before the prctl took effect
             os._exit(0)
+        if hook is not None:
+            os.nice(19)  # else bursts of decoding threads take the training loops' cores, a quarter of their time
         s = Sampler(**init)
         s.load_state_dict(state)
         snaps, lock = {}, threading.Lock()
@@ -811,15 +926,28 @@ def _produce(init, state, args, keep, q, req, ans, parent):
                     snap = snaps[k]
                 ans.put(s.state_dict(snap))
 
+        snaps[0] = s.snapshot()
         threading.Thread(target=serve, daemon=True).start()
+        busy = 0.0
         for seq in itertools.count(1):
             if os.getppid() != parent:
                 os._exit(0)
-            rows = s.batch(*args)
+            if hook is not None and seq == 2:
+                fn, name, size, slots, at, step = hook.get()
+                shm = shared_memory.SharedMemory(name)
+            t = time.monotonic()
+            rows, last = s.batch(*args), s.last
+            if hook is not None and seq > 1:
+                rows, last = fn(at + (seq - 1) * step, rows, last), {}
+                busy += time.monotonic() - t
+                space.acquire()
+                t, lo = time.monotonic(), seq % slots * size
+                rows = store(rows, shm.buf, lo, lo + size)
+            busy += time.monotonic() - t
             with lock:
                 snaps[seq] = s.snapshot()
                 snaps.pop(seq - keep, None)
-            q.put((seq, rows, s.last, s.seen))
+            q.put((seq, rows, last, s.seen, busy))
     except BaseException as e:  # surface in the training process instead of hanging it
         q.put(e)
         ans.put(e)
@@ -827,49 +955,78 @@ def _produce(init, state, args, keep, q, req, ans, parent):
 
 class Prefetch:
     """Builds the sampler's batches in a child process, so batch building never competes with
-    the training loop for the GIL; same batches and states as the sampler itself."""
+    the training loop for the GIL; same batches and states as the sampler itself. workers > 1 (a split
+    sampler): that many children take turns at the rank's batches, each drawing as one of world * workers ranks.
+    prepared: past each child's first batch, batch() returns what prepare()'s function makes of it, its arrays in shared
+    memory until free()."""
 
-    def __init__(self, sampler, depth=256):
+    SLOTS = 48  # a child's prepared batches in shared memory
+
+    def __init__(self, sampler, depth=256, workers=1, prepared=False):
+        assert workers == 1 or sampler.own
+        self.prepared, self.hooks, self.rings, self.linked = prepared, [], [], set()
         self.sampler, self.depth, self.args = sampler, depth, None
-        self.last, self.seq, self._seen = {}, 0, sampler.seen
-        self.waited = 0.0  # seconds training blocked on the child
+        self.last, self._seen = {}, sampler.seen
+        self.waited = 0.0  # seconds training blocked on the children
+        self.procs, self.seq, self._busy = [], [0] * workers, [0.0] * workers
+        self.states, self.turn = [], 0
+
+    @property
+    def busy(self):
+        """Seconds the children, at once, spent building the batches handed to training."""
+        return sum(self._busy) / len(self._busy)
 
     def batch(self, n, rank=0, world=1):
         if self.args is None:
-            self.args = (n, rank, world)
+            self.args, w = (n, rank, world), len(self.seq)
             ctx = mp.get_context("spawn")
-            self.q, self.req, self.ans = ctx.Queue(self.depth), ctx.Queue(), ctx.Queue()
-            state, keep = self.sampler.state_dict(), 2 * self.depth + 4
-            self.proc = ctx.Process(
-                target=_produce,
-                args=(
-                    self.sampler.init,
-                    state,
-                    self.args,
-                    keep,
-                    self.q,
-                    self.req,
-                    self.ans,
-                    os.getpid(),
-                ),
-                daemon=True,
-            )
-            self.proc.start()
+            depth = -(-self.depth // w)
+            for j, state in enumerate(self.states or [self.sampler.state_dict()] * w):
+                q, req, ans = ctx.Queue(depth), ctx.Queue(), ctx.Queue()
+                hook = (ctx.SimpleQueue(), ctx.Semaphore(self.SLOTS)) if self.prepared else (None, None)
+                args = (n, rank * w + j, world * w)
+                proc = ctx.Process(
+                    target=_produce,
+                    args=(self.sampler.init, state, args, 2 * depth + 4, q, req, ans, os.getpid(), *hook),
+                    daemon=True,
+                )
+                self.hooks.append(hook)
+                proc.start()
+                self.procs.append((proc, q, req, ans))
         assert self.args == (n, rank, world), "prefetch needs fixed batch arguments"
-        t = time.monotonic()
-        self.seq, rows, self.last, self._seen = self._get(self.q)
+        t, j = time.monotonic(), self.turn
+        proc, q, *_ = self.procs[j]
+        self.seq[j], rows, self.last, _, self._busy[j] = self._get(proc, q)
+        self.turn, self._seen = (j + 1) % len(self.procs), self._seen + n * world
         self.waited += time.monotonic() - t
+        if not isinstance(rows, np.ndarray):
+            if j not in self.linked:  # both ends hold it
+                self.rings[j].unlink()
+                self.linked.add(j)
+            self.used = j
+            rows = tree(lambda v: v.array(self.rings[j].buf), rows)
         return rows
 
-    def _get(self, q):
-        """Next item from the child; raises if it failed or died (e.g. OOM-killed) instead of hanging."""
+    def prepare(self, fn, size):
+        """After the first batch: fn(k, rows, last) of the rank's k-th batch, of at most size bytes."""
+        w = len(self.procs)
+        for j, (hook, _) in enumerate(self.hooks):
+            self.rings.append(shared_memory.SharedMemory(create=True, size=size * self.SLOTS))
+            hook.put((fn, self.rings[j].name, size, self.SLOTS, (j - self.turn + 1) % w, w))
+
+    def free(self):
+        """The last batch's arrays."""
+        self.hooks[self.used][1].release()
+
+    def _get(self, proc, q):
+        """Next item from a child; raises if it failed or died (e.g. OOM-killed) instead of hanging."""
         while True:
             try:
                 item = q.get(timeout=10)
                 break
             except queue.Empty:
-                if not self.proc.is_alive():
-                    raise RuntimeError(f"prefetch worker died (exit {self.proc.exitcode})") from None
+                if not proc.is_alive():
+                    raise RuntimeError(f"prefetch worker died (exit {proc.exitcode})") from None
         if isinstance(item, BaseException):
             raise RuntimeError("prefetch worker failed") from item
         return item
@@ -882,13 +1039,21 @@ class Prefetch:
         return getattr(self.sampler, k)
 
     def state_dict(self):
-        """State after the last batch handed to training (the child runs ahead of it)."""
+        """State after the last batch handed to training (the children run ahead of it)."""
         if self.args is None:
+            assert not self.states, "state before the first batch of a resume"
             return self.sampler.state_dict()
-        self.req.put(self.seq)
-        return self._get(self.ans)
+        out = []
+        for (proc, _, req, ans), seq in zip(self.procs, self.seq):
+            req.put(seq)
+            out.append(self._get(proc, ans))
+        return out[0] | (dict(seen=self._seen, workers=out, turn=self.turn) if len(out) > 1 else {})
 
     def load_state_dict(self, state):
         assert self.args is None, "load state before the first batch"
-        self.sampler.load_state_dict(state)
-        self._seen = self.sampler.seen
+        workers = state.get("workers", [state])
+        assert len(workers) == len(self.seq), "Checkpoint sampler workers differ"
+        self.sampler.load_state_dict(workers[0])
+        if len(workers) > 1:
+            self.states, self.turn = workers, state["turn"]
+        self._seen = state["seen"]

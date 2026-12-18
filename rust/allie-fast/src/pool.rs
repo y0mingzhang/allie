@@ -230,6 +230,19 @@ impl Pool {
     }
 }
 
+/// Thread t of nt's part of several jobs of (steps, cost a step) each: f(job, from, to), in eights.
+pub fn split(jobs: &[(usize, usize)], t: usize, nt: usize, mut f: impl FnMut(usize, usize, usize)) {
+    let all: usize = jobs.iter().map(|(n, c)| n * c).sum();
+    let (a, z, mut at) = (all * t / nt, all * (t + 1) / nt, 0);
+    for (j, &(n, c)) in jobs.iter().enumerate() {
+        let cut = |v: usize| (v.saturating_sub(at) / c).next_multiple_of(8).min(n);
+        if cut(a) < cut(z) {
+            f(j, cut(a), cut(z));
+        }
+        at += n * c;
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         if unsafe { libc::getpid() } != self.pid {
@@ -329,5 +342,31 @@ mod tests {
         assert_eq!(hits.load(SeqCst), 50 * n);
         assert_eq!(phase.load(SeqCst), 50);
         pool.wake();
+    }
+
+    #[test]
+    #[ignore]
+    fn bench() {
+        for n in [4, 8, 12, 16] {
+            let (ids, caches) = crate::cpus::choose(n, None).unwrap();
+            println!("{n} threads on {ids:?}, caches {caches:?}");
+            let pool = Pool::new(n, Some(ids), Some(caches), 0.001);
+            let each = |what: &str, spin: u32| {
+                let t = Instant::now();
+                pool.run(&|t| (0..20000).for_each(|_| {
+                    (0..spin).for_each(|_| std::hint::spin_loop());
+                    pool.barrier(t);
+                }));
+                println!("  {what}: {:.0} ns", t.elapsed().as_nanos() as f64 / 2e4);
+            };
+            each("a barrier", 0);
+            each("with some work", 50);
+            let t = Instant::now();
+            (0..20000).for_each(|_| pool.run(&|_| ()));
+            println!("  a run: {:.0} ns", t.elapsed().as_nanos() as f64 / 2e4);
+        }
+        let t = Instant::now();
+        (0..1000000).for_each(|_| std::hint::spin_loop());
+        println!("pause: {:.0} ns", t.elapsed().as_nanos() as f64 / 1e6);
     }
 }

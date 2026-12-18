@@ -15,9 +15,13 @@ import triton
 import triton.language as tl
 from torch import Tensor, nn
 
+from allie.model import attend, linear, lookup, losses, mirrored, mlp, residual, router
 from allie.model import shard as expert_shard
-from allie.model.arch import swiglu_hidden
-from allie.model.moe import MoE, replay_context
+from allie.model.board import mover, sight, turn, turned
+from allie.model.squarehead import SquareHead
+from allie.model.squarenet import NetHead, paths
+from allie.model.times import trails
+from allie.model.moe import MoE, book_once, rebalance, reduce_stats, replay_context
 
 dynamo.config.recompile_limit = 64
 # set by model.network.configure: the device, args (num_layers, num_iterations) and attention backend
@@ -189,6 +193,7 @@ def ba_plus_cAA_kernel(
     c_stride_c,
     alpha,
     beta,
+    gamma,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -237,6 +242,7 @@ def ba_plus_cAA_kernel(
     # Apply alpha and beta
     accumulator *= alpha
     accumulator += a_add * beta
+    accumulator += tl.where(offs_am[:, None] == offs_an[None, :], gamma, 0.0)
 
     out_dtype = C_ptr.dtype.element_ty
     output = accumulator.to(out_dtype)
@@ -254,9 +260,9 @@ def ba_plus_cAA_kernel(
     tl.store(c_ptrs_t, output.T, mask=c_mask_t)
 
 
-def ba_plus_cAA(A: torch.Tensor, alpha: float, beta: float, out: torch.Tensor):
+def ba_plus_cAA(A: torch.Tensor, alpha: float, beta: float, out: torch.Tensor, gamma: float = 0.0):
     """
-    Launch Triton kernel to compute C = alpha * A @ A.T + beta * A
+    Launch Triton kernel to compute C = alpha * A @ A.T + beta * A + gamma * I
     """
     assert A.ndim == 2 or A.ndim == 3
     M, K = A.shape[-2:]
@@ -281,8 +287,12 @@ def ba_plus_cAA(A: torch.Tensor, alpha: float, beta: float, out: torch.Tensor):
         c_stride_c=out.stride(-1),
         alpha=alpha,
         beta=beta,
+        gamma=gamma,
     )
     return out
+
+
+FUSED_XSA = False  # --fused-xsa
 
 
 # Computed for num_iters=5, safety_factor=2e-2, cushion=2
@@ -295,8 +305,7 @@ polar_express_coeffs = [
 ]
 
 
-@torch.compile(dynamic=False, fullgraph=True)  # Must use dynamic=False or else it's much slower
-def polar_express(G: torch.Tensor, split_baddbmm: bool = False):
+def _polar(G: torch.Tensor, split_baddbmm: bool = False):
     """
     Polar Express Sign Method: https://arxiv.org/pdf/2505.16932
     by Noah Amsel, David Persson, Christopher Musco, Robert M. Gower.
@@ -342,6 +351,28 @@ def polar_express(G: torch.Tensor, split_baddbmm: bool = False):
     return X
 
 
+def _polar_fused(G):
+    """_polar of [n x rows x columns], X = (a I + b A + c A A) X in one product; few matrices: by kernels cheap to launch."""
+    few = G.numel() < 1 << 22
+    X = G.bfloat16()
+    X = X.mT if G.size(-2) > G.size(-1) else X
+    X = (X / (X.norm(dim=(-2, -1), keepdim=True) * (1 + 2e-2) + 1e-6)).contiguous()
+    A = X.new_empty(*X.shape[:-1], X.size(-2))
+    B, eye = torch.empty_like(A), torch.eye(X.size(-2), dtype=X.dtype, device=X.device)
+    for a, b, c in polar_express_coeffs:
+        if few:
+            A = X @ X.mT
+            B = torch.baddbmm(b * A + a * eye, A, A, alpha=c)
+        else:
+            XXT(X, out=A)
+            ba_plus_cAA(A, alpha=c, beta=b, out=B, gamma=a)
+        X = linear.bmm(B, X) if linear.KERNEL and not few else B @ X
+    return X.mT if G.size(-2) > G.size(-1) else X
+
+
+polar_express = torch.compile(_polar, dynamic=False, fullgraph=True)  # dynamic=False or else it's much slower
+
+
 # -----------------------------------------------------------------------------
 # Compiled helpers for NorMuon by @chrisjmccormick
 
@@ -355,8 +386,7 @@ def cautious_wd_and_update_inplace(p, v, wd_tensor, lr_tensor):
     p.copy_(p - (p * mask * wd_factor * lr_factor) - (v * lr_factor))
 
 
-@torch.compile(dynamic=False, fullgraph=True)
-def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red_dim):
+def _variance_reduction(v_chunk, second_momentum_buffer, beta2, red_dim):
     """NorMuon variance reduction. Algebraically fuses the normalization steps to minimize memory ops."""
     v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
     red_dim_size = v_chunk.size(red_dim)
@@ -370,10 +400,44 @@ def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red
     return v_chunk.mul_(final_scale.type_as(v_chunk))
 
 
+apply_normuon_variance_reduction = torch.compile(_variance_reduction, dynamic=False, fullgraph=True)
+FUSED_OPTIM = False  # --fused-optim
+
+
+@torch.compile(dynamic=False, fullgraph=True)
+def normuon_updates(jobs):
+    """NorMuon's, a job per group: grads, momentum, second moments, weights and their BF16 copy; momentum, lr and wd
+    (0-D CPU tensors); the grads' shape as matrices, the second moments' dimension and their decay."""
+    for g, buf, second, w, out, m, lr, wd, shape, dim, beta2 in jobs:
+        g = g.float()
+        b = buf * m + g * (1 - m)
+        buf.copy_(b)
+        v = _polar_fused((g + (b - g) * m).view(shape).flatten(0, -3)).reshape(shape)
+        v = _variance_reduction(v, second, beta2, dim).view(g.shape)
+        w.copy_(w - w * (v * w >= 0) * wd * lr - v * lr)
+        out.copy_(w)
+
+
+@torch.compile(dynamic=False, fullgraph=True)
+def adam_updates(jobs):
+    """DistAdam's, a job per parameter: weights, their copy (or None), moments, grad; step size and decay (0-D CPU
+    tensors), betas, eps."""
+    for w, out, avg, sq, g, step, decay, beta1, beta2, eps in jobs:
+        g = g.float()
+        a, s = avg * beta1 + g * (1 - beta1), sq * beta2 + g * g * (1 - beta2)
+        avg.copy_(a)
+        sq.copy_(s)
+        u = a / (s.sqrt() + eps) * step
+        w.copy_(w - u - w * (u * w > 0) * decay)
+        if out is not None:
+            out.copy_(w)
+
+
 # -----------------------------------------------------------------------------
 # BF16 weights with FP32 master shards (ZeRO-2): each attention/MLP matrix's micro-batch grads are
 # averaged over ranks straight into its NorMuon owner's FP32 row during backward
 
+LAST_MONTH = 115  # dates: 2026-08
 CKPT = "none"  # "eager": each training block runs its compiled graph under an eager checkpoint
 CKPT_LAYERS = 1 << 30  # blocks with layer_idx < CKPT_LAYERS are checkpointed (--ckpt-frac)
 DEFER = False  # eager checkpoints: NorMuon's param broadcasts finish under the next forward
@@ -409,7 +473,9 @@ def reduce_to_owner(p):
     """Post-accumulate hook: average this micro-batch's BF16 grad over ranks straight into its
     owner's FP32 row, then drop it. Up to INFLIGHT_BYTES of reduces in flight overlap the rest of
     the backward (a byte cap, not a count cap: a block's grads arrive together)."""
-    if not _inflight:
+    if p.grad is None or expert_shard.ONCE and not expert_shard.LAST:
+        return  # no live block reads it, or p.grad gains the next micro-batch's
+    if not _inflight and not expert_shard.ONCE:  # once a step: left in flight under the expert shards' step
         torch.autograd.Variable._execution_engine.queue_callback(_drain)
     g, p.grad = p.grad, None
     # one rank has nothing to reduce: no collective, no stream sync per param
@@ -429,6 +495,19 @@ def reduce_to_owner(p):
 class _Done:
     def wait(self):
         pass
+
+
+class _Late:
+    """An all-gather from `out` of parameters nothing reads before sync_params, into them or into copies."""
+
+    def __init__(self, work, params, copies, out):
+        self.work, self.params, self.copies, self.out = work, params, copies, out
+
+    @torch.no_grad()
+    def wait(self):
+        self.work.wait()
+        if self.copies:
+            torch._foreach_copy_(self.params, self.copies)
 
 
 class NorMuon(torch.optim.Optimizer):
@@ -458,6 +537,7 @@ class NorMuon(torch.optim.Optimizer):
     def __init__(self, params, lr=0.02, weight_decay=0.01, momentum=0.95, beta2=0.95, local=False):
         defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, beta2=beta2)
         self.local = local
+        self.equal = False  # rows to norm 1 before the polar factor
         self.world_size = 1 if local else dist.get_world_size()
         # params whose broadcast from their owner waits for launch(), after the step's collectives
         self._deferred = [] if DEFER and self.world_size > 1 else None
@@ -470,13 +550,25 @@ class NorMuon(torch.optim.Optimizer):
         )
         rank = 0 if local else dist.get_rank()
         self._flat, self._pflat = {}, {}
+        # each group's first parameter owned here, and its parameters' rows among all ranks'; fused: not every group's
+        # first on rank 0, but on the rank after the last group's last or, packed, so that all ranks have as much
+        self._lo, self._rows, shift = [], [], 0
+        packed = FUSED_OPTIM and expert_shard.ONCE and not local
+        self.flat = {}  # pack()'s buffers
+        shifts = self.balance() if packed else None
         for i, group in enumerate(self.param_groups):
-            ps, n = group["params"], group["chunk_size"]
+            ps, n, w = group["params"], group["chunk_size"], self.world_size
+            shift = shifts[i] if packed else shift
+            self._lo.append((rank - shift) % w * n)
+            self._rows.append([(k // n + shift) % w * n + k % n for k in range(len(ps))])
+            shift += FUSED_OPTIM * -(-len(ps) // n)
             if not getattr(ps[0], "master", False):
                 continue
-            lo = rank * n
+            lo = self._lo[i]
             if lo < len(ps):
                 group["master"] = torch.stack([p.fp32 for p in ps[lo : lo + n]]).to(ps[0].device)
+            if packed:
+                continue
             if not local:  # local rows are built at the step (step())
                 self._flat[i] = torch.zeros((n, *ps[0].shape), dtype=torch.float32, device=ps[0].device)
             self._pflat[i] = torch.zeros(
@@ -484,16 +576,67 @@ class NorMuon(torch.optim.Optimizer):
                 dtype=ps[0].dtype,
                 device=ps[0].device,
             )
-            for k, p in enumerate(ps):
-                self._pflat[i][k].copy_(p.detach())
-                p.data, p.fresh, p.owner = self._pflat[i][k], True, k // n
+            for k, (p, row) in enumerate(zip(ps, self._rows[i])):
+                self._pflat[i][row].copy_(p.detach())
+                p.data, p.fresh, p.owner = self._pflat[i][row], True, row // n
                 owned = lo <= k < lo + n and not local
                 p.main_grad = self._flat[i][k - lo] if owned else None
                 del p.fp32
                 if not local:
                     p.register_post_accumulate_grad_hook(reduce_to_owner)
+        if packed:
+            self.pack()
+        self._rates = {}  # fused: a group's first parameter -> its learning rate and weight decay multipliers
         # by index: load_state_dict replaces the group dicts
         self._group_of = {p: i for i, g in enumerate(self.param_groups) for p in g["params"]}
+
+    def sizes(self, group, shift):
+        """The numbers each rank owns, the group's first parameters' rank shift."""
+        ps, n, w = group["params"], group["chunk_size"], self.world_size
+        counts = (min(n, max(0, len(ps) - (r - shift) % w * n)) for r in range(w))
+        return [-(-c * ps[0].numel() // 64) * 64 for c in counts]
+
+    def balance(self):
+        """The rank of each group's first parameters, the largest groups' first, that leaves the fullest rank least full."""
+        w, total, shifts = self.world_size, {}, {}
+        for i, g in sorted(enumerate(self.param_groups), key=lambda v: -v[1]["chunk_size"] * v[1]["params"][0].numel()):
+            t = total.get(g["params"][0].dtype, [0] * w)
+            sums = [[a + b for a, b in zip(t, self.sizes(g, s))] for s in range(w)]
+            shifts[i] = min(range(w), key=lambda s: sorted(sums[s], reverse=True))
+            total[g["params"][0].dtype] = sums[shifts[i]]
+        return shifts
+
+    def pack(self):
+        """Every parameter a view of one buffer a dtype, [ranks x size], each rank's own in its row; grads reduce likewise
+        (begin), so a step takes one reduce-scatter and two all-gathers."""
+        w, ends = self.world_size, {}
+        self._at = []  # each group's dtype and where its rows start in each rank's
+        for group, rows in zip(self.param_groups, self._rows):
+            dtype, sizes = group["params"][0].dtype, self.sizes(group, rows[0] // group["chunk_size"])
+            self._at.append((dtype, ends.get(dtype, [0] * w)))
+            ends[dtype] = [a + b for a, b in zip(self._at[-1][1], sizes)]
+        ends = {dtype: max(v) for dtype, v in ends.items()}
+        for dtype, size in ends.items():
+            self.flat[dtype] = torch.zeros(w, size, dtype=dtype, device=device)
+        self._grad_at = dict(zip(ends, (0, *ends.values())))  # in the grads' buffer, BF16
+        self._size = sum(ends.values())
+        for group, (dtype, at), rows in zip(self.param_groups, self._at, self._rows):
+            for p, row in zip(group["params"], rows):
+                p.owner, k = divmod(row, group["chunk_size"])
+                start = at[p.owner] + k * p.numel()
+                view = self.flat[dtype][p.owner][start:][: p.numel()].view_as(p)
+                p.data, p.pack = view.copy_(p.detach()), self._grad_at[dtype] + start
+                if hasattr(p, "fp32"):
+                    del p.fp32
+
+    @torch.no_grad()
+    def begin(self):
+        """After the backwards: reduce the packed grads."""
+        ps = [p for g in self.param_groups for p in g["params"] if p.grad is not None]
+        send = torch.zeros(self.world_size, self._size, dtype=torch.bfloat16, device=device)
+        torch._foreach_copy_([send[p.owner][p.pack :][: p.numel()].view_as(p) for p in ps], [p.grad for p in ps])
+        self.grads = send.new_empty(self._size)
+        self.work = dist.reduce_scatter_tensor(self.grads, send.view(-1), op=dist.ReduceOp.AVG, async_op=True)
 
     def launch(self):
         """Broadcast the updated rows from their owners in block order. Call after the step's last
@@ -505,7 +648,8 @@ class NorMuon(torch.optim.Optimizer):
         sync_params(-1)
 
     @torch.no_grad()
-    def step(self):
+    def step(self, only=None):
+        """only: of these groups (FUSED_OPTIM)."""
         # Efficient distributed step by @YouJiacheng, @KonstantinWilleke, @alexrgilbert,
         # @adricarda, @tuttyfrutyee, @vdlad, @ryanyang0, @vagrawal, @varunneal, @chrisjmccormick
         if self._deferred is not None:  # the last step's broadcasts, if a block has not run
@@ -514,20 +658,27 @@ class NorMuon(torch.optim.Optimizer):
             self.local
         ):  # the shards' grads (expert_shard.finish: BF16, FP32 once a second micro-batch adds) as FP32 rows
             expert_shard.reset()
-            for i, g in enumerate(self.param_groups):
-                ps = g["params"]
+            for i in range(len(self.param_groups)) if only is None else only:
+                ps = self.param_groups[i]["params"]
                 self._flat[i] = ps[0].new_empty((len(ps), *ps[0].shape), dtype=torch.float32)
                 for k, p in enumerate(ps):
-                    self._flat[i][k].copy_(p.part)
+                    part = getattr(p, "part", None)  # None: idle
+                    self._flat[i][k].zero_() if part is None else self._flat[i][k].copy_(part)
                     p.part = None
         rank = 0 if self.local else dist.get_rank()
+        if self.flat:
+            return self.fused()
         group_infos = []
-        for group in self.param_groups:
+        for i, group in enumerate(self.param_groups):
+            if only is not None and i not in only:
+                group_infos.append(None)
+                continue
             params: list[Tensor] = group["params"]
             chunk_size = group["chunk_size"]
             flat = self._flat.get(self._group_of[params[0]])
             if flat is not None:  # already averaged into this rank's rows
-                _drain()
+                if not self.local:  # whose own grads reset() has waited for: the others' stay in flight
+                    _drain()
                 for p in params:
                     p.fresh = True
                 # No collective remains for these rows. After step(), fresh=True
@@ -541,10 +692,11 @@ class NorMuon(torch.optim.Optimizer):
                 dtype=params[0].dtype,
                 device=params[0].device,
             )
-            for i, p in enumerate(params):
-                stacked_grads[i].copy_(p.grad, non_blocking=True)
-            if len(params) < padded_num_params:
-                stacked_grads[len(params) :].zero_()
+            rows = self._rows[self._group_of[params[0]]]
+            for i, p in zip(rows, params):
+                stacked_grads[i].zero_() if p.grad is None else stacked_grads[i].copy_(p.grad, non_blocking=True)
+            for i in set(range(padded_num_params)) - set(rows):
+                stacked_grads[i].zero_()
 
             grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
 
@@ -552,6 +704,8 @@ class NorMuon(torch.optim.Optimizer):
 
             group_infos.append(dict(grad_chunk=grad_chunk, reduce_future=reduce_future))
 
+        if FUSED_OPTIM:
+            return self.fused(group_infos)
         all_gather_infos = []
         # Second pass: wait for gradients, compute updates for the local shard of parameters,
         # and launch all async all_gather operations.
@@ -576,6 +730,14 @@ class NorMuon(torch.optim.Optimizer):
             # Apply momentum update to the persistent momentum buffer in-place
             momentum_buffer.lerp_(grad_chunk[:num_params], 1 - group["momentum"])
             updated_grads = grad_chunk[:num_params].lerp_(momentum_buffer, group["momentum"])
+            for p, g in zip(params[module_idx : module_idx + num_params], updated_grads):
+                if (inv := getattr(p, "input_inv", None)) is not None:  # TrainingManager.whiten
+                    g = g[: len(g) * 3 // 4] if p.label == "attn" else g  # Q, K, V; O reads the heads
+                    g.copy_(g @ inv)
+
+            if self.equal and "gate" not in params[0].label:  # MuonEq-R (arXiv:2603.28254)
+                rows = updated_grads.flatten(2) if params[0].ndim == 4 else updated_grads
+                rows.div_(rows.norm(dim=-1, keepdim=True).clamp_min(1e-10))
 
             grad_shape = updated_grads.shape
             if params[module_idx].label == "attn":
@@ -586,6 +748,9 @@ class NorMuon(torch.optim.Optimizer):
 
             ref_param = params[module_idx]
             param_shape = ref_param.shape
+            if ref_param.ndim == 4:  # conv kernels: out x (in, height, width)
+                updated_grads = updated_grads.flatten(2)
+                param_shape = updated_grads.shape[1:]
 
             # The below shape-based heuristic assumes that matrices have their input along the
             # row dimension and their output along the columns. Gates are an exception.
@@ -602,27 +767,7 @@ class NorMuon(torch.optim.Optimizer):
                     )
             second_momentum_buffer = group["second_momentum_buffer"]
 
-            if "param_lr_cpu" not in group:
-                # Define multipliers for ALL params in this group (global, not per-shard)
-                lr_mults = []
-                wd_mults = []
-                for p in params:
-                    # Increase learning rate for modules with larger inputs than outputs.
-                    # This shape check also assumes rows=input, columns=output, so take care
-                    # when changing memory layouts. @chrisjmccormick
-                    shape = p.shape
-                    if len(shape) >= 2:
-                        shape_mult = max(1.0, shape[-2] / shape[-1]) ** 0.5
-                    else:
-                        shape_mult = 1.0
-                    lr_mults.append(shape_mult * getattr(p, "lr_mul", 1.0))
-                    wd_mults.append(getattr(p, "wd_mul", 1.0))
-                # Define as cpu tensors to enable Inductor constant folding
-                group["param_lr_cpu"] = torch.tensor(lr_mults, dtype=torch.float32, device="cpu")
-                group["param_wd_cpu"] = torch.tensor(wd_mults, dtype=torch.float32, device="cpu")
-
-            eff_lr_all = group["param_lr_cpu"] * group["lr"]
-            eff_wd_all = group["param_wd_cpu"] * group["weight_decay"] * group["lr"]
+            eff_lr_all, eff_wd_all = self.rates(group)
 
             # Slice the portion corresponding to this rank's shard
             eff_lr_cpu = eff_lr_all[module_idx : module_idx + num_params]
@@ -658,6 +803,8 @@ class NorMuon(torch.optim.Optimizer):
                 param_chunk = group["master"] if owned else torch.stack(params[module_idx : module_idx + num_params])
 
                 for local_idx in range(num_params):
+                    if getattr(params[module_idx + local_idx], "idle", False):
+                        continue
                     cautious_wd_and_update_inplace(
                         param_chunk[local_idx],
                         v_chunk[local_idx],
@@ -677,11 +824,11 @@ class NorMuon(torch.optim.Optimizer):
 
             if direct_publish:  # owners broadcast in launch(); padding rows stay untouched
                 if not self.local:
-                    self._deferred += params
+                    self._deferred += [p for p in params if not getattr(p, "idle", False)]
                 continue
             stacked_params = (
                 torch.empty(
-                    (padded_num_params, *param_shape),
+                    (padded_num_params, *ref_param.shape),
                     dtype=updated_params.dtype,
                     device=updated_params.device,
                 )
@@ -710,6 +857,87 @@ class NorMuon(torch.optim.Optimizer):
             unstacked_params = torch.unbind(stacked_params)
             for i, p in enumerate(orig_params):
                 p.copy_(unstacked_params[i], non_blocking=True)
+        if self.local:
+            self._flat.clear()
+
+    def rates(self, group):
+        """Its parameters' learning rates and weight decays."""
+        if "param_lr_cpu" not in group:
+            # Define multipliers for ALL params in this group (global, not per-shard)
+            lr_mults = []
+            wd_mults = []
+            for p in group["params"]:
+                # Increase learning rate for modules with larger inputs than outputs.
+                # This shape check also assumes rows=input, columns=output, so take care
+                # when changing memory layouts. @chrisjmccormick
+                shape = p.shape
+                if len(shape) >= 2:
+                    shape_mult = max(1.0, shape[-2] / shape[-1]) ** 0.5
+                else:
+                    shape_mult = 1.0
+                lr_mults.append(shape_mult * getattr(p, "lr_mul", 1.0))
+                wd_mults.append(getattr(p, "wd_mul", 1.0))
+            # Define as cpu tensors to enable Inductor constant folding
+            group["param_lr_cpu"] = torch.tensor(lr_mults, dtype=torch.float32, device="cpu")
+            group["param_wd_cpu"] = torch.tensor(wd_mults, dtype=torch.float32, device="cpu")
+        return group["param_lr_cpu"] * group["lr"], group["param_wd_cpu"] * group["weight_decay"] * group["lr"]
+
+    def fused(self, infos=None):
+        """step's updates of every group in one compiled graph."""
+        assert self._deferred is None and not self.equal
+        jobs, gathers, rank = [], [], 0 if self.local else dist.get_rank()
+        if self.flat:
+            self.work.wait()
+            outs = {dtype: torch.zeros_like(v[0]) for dtype, v in self.flat.items()}
+        for i, group in enumerate(self.param_groups):
+            if infos and infos[i] is None:
+                continue
+            params, n, p, lo = group["params"], group["chunk_size"], group["params"][0], self._lo[i]
+            count, owned = min(n, max(0, len(params) - lo)), getattr(p, "master", False)
+            if self.flat:
+                (dtype, at), end = self._at[i], count * p.numel()
+                at = at[rank]
+                g = self.grads[self._grad_at[dtype] + at :][:end].view(count, *p.shape)
+                out = outs[dtype][at:][:end].view_as(g)
+            else:
+                infos[i]["reduce_future"].wait()
+                grads, flat = infos[i]["grad_source" if owned else "grad_chunk"], self._pflat.get(i)
+                g, out = grads[:count], flat[lo : lo + n] if self.local else torch.empty_like(grads, dtype=p.dtype)
+            if count:
+                shape = g.shape
+                if p.label == "attn":
+                    shape = (4 * len(g), p.shape[0] // 4, p.shape[1])
+                elif p.ndim == 4:
+                    shape = (len(g), len(p), p[0].numel())
+                tall = len(p) >= p[0].numel() if p.ndim == 4 else p.shape[-2] >= p.shape[-1]
+                dim = -1 if tall or "gate" in p.label else -2
+                if "momentum_buffer" not in group:
+                    u = g.view(shape)
+                    u = u[..., :1] if dim == -1 else u[..., :1, :]
+                    group["momentum_buffer"] = torch.zeros_like(g, dtype=torch.float32)
+                    group["second_momentum_buffer"] = torch.zeros_like(u, dtype=torch.float32)
+                if p not in self._rates:
+                    self.rates(group)
+                    self._rates[p] = [set(group[k].tolist()) for k in ("param_lr_cpu", "param_wd_cpu")]
+                    assert not any(getattr(p, "idle", False) or hasattr(p, "input_inv") for p in params)
+                (lr,), (wd,) = self._rates[p]  # one for all
+                scalars = group["momentum"], lr * group["lr"], wd * group["weight_decay"] * group["lr"]
+                w = group["master"] if owned else torch.stack(params[lo : lo + count])
+                buffers = group["momentum_buffer"], group["second_momentum_buffer"]
+                scalars = *map(torch.tensor, scalars), tuple(shape), dim, group["beta2"]
+                jobs.append((g, *buffers, w, out[:count], *scalars))
+            if not self.local and not self.flat:
+                out[count:].zero_()
+                gathers.append((params, out, flat, self._rows[i]))
+        normuon_updates(jobs)
+        for dtype, v in self.flat.items():
+            work = dist.all_gather_into_tensor(v.view(-1), outs[dtype], async_op=True)
+            _bcast.setdefault(-1, []).append(work)
+        for params, out, flat, rows in gathers:
+            whole = out.new_empty((self.world_size * len(out), *out.shape[1:])) if flat is None else flat
+            work = dist.all_gather_into_tensor(whole, out, async_op=True)
+            copies = [] if flat is not None else [whole[k] for k in rows]
+            _bcast.setdefault(-1, []).append(_Late(work, params, copies, out))
         if self.local:
             self._flat.clear()
 
@@ -762,10 +990,10 @@ class DistAdam(torch.optim.Optimizer):
 
     @torch.no_grad()
     def _sync_gradient(self, param):
-        if not self.should_sync:
+        grad = param.grad
+        if not self.should_sync or grad is None:  # None: no live block reads it (TrainingManager.grow)
             return
 
-        grad = param.grad
         if param.numel() < 1024:
             # Small params: use all_reduce (no scatter/gather needed)
             self._reduce_scatter_futures[param] = (
@@ -791,6 +1019,32 @@ class DistAdam(torch.optim.Optimizer):
             if k in lm_head_state:
                 embed_state[k] = lm_head_state[k].clone()
         embed.data.copy_(lm_head.data)
+
+    @torch.no_grad()
+    def fused(self):
+        """step in one compiled graph."""
+        rank, jobs, gathers = dist.get_rank(), [], []
+        for group in self.param_groups:
+            (beta1, beta2), eps = group["betas"], group["eps"]
+            for p in group["params"]:
+                if p not in self._reduce_scatter_futures:
+                    continue
+                work, g = self._reduce_scatter_futures[p]
+                work.wait()
+                n, mine = p.shape[0] // self.world_size, p.detach()
+                if p.numel() >= 1024:
+                    mine = mine[rank * n : (rank + 1) * n]
+                    gathers.append((p.detach(), mine))
+                state, lr = self.state[p], group["lr"] * getattr(p, "lr_mul", 1.0)
+                state["step"] += 1
+                t, master = state["step"], state.get("master")
+                step = torch.tensor(lr * (1 - beta2**t) ** 0.5 / (1 - beta1**t))
+                decay = torch.tensor(lr * lr * group["weight_decay"] * getattr(p, "wd_mul", 1.0))
+                weights = (mine, None) if master is None else (master, mine)
+                jobs.append((*weights, state["exp_avg"], state["exp_avg_sq"], g, step, decay, beta1, beta2, eps))
+        adam_updates(jobs)
+        self._reduce_scatter_futures.clear()
+        _bcast.setdefault(-1, []).extend(dist.all_gather_into_tensor(*v, async_op=True) for v in gathers)
 
     @torch.compile
     @torch.no_grad()
@@ -904,7 +1158,7 @@ def rotary(x_BTHD: Tensor, cos: Tensor, sin: Tensor):
 
 @dataclass
 class AttnArgs:
-    ve: torch.Tensor
+    ve: torch.Tensor | tuple  # tuple: the table, the tokens, their model.lookup.routes
     sa_lambdas: torch.Tensor
     seqlens: torch.Tensor
     bm_size: int
@@ -912,29 +1166,38 @@ class AttnArgs:
     sin: torch.Tensor
     attn_scale: float
     xsa: torch.Tensor | None = None  # (heads,) XSA strength logits (arch xsa)
+    canon: torch.Tensor | None = None  # [dim x 2 x n] (arch canon)
 
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, dim: int, head_dim: int, num_heads: int, layer_idx: int):
+    def __init__(self, dim: int, head_dim: int, num_heads: int, ve: bool):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.dim = dim
         self.hdim = num_heads * head_dim
 
-        assert self.hdim == self.dim, "num_heads * head_dim must equal model_dim"
         std = self.dim**-0.5
         bound = (3**0.5) * std  # improved init scale by @YouJiacheng
         # merged QKVO weights: suggested by many, implemented by @fernbear.bsky.social, and further improved by @YouJiacheng
         # https://x.com/hi_tysam/status/1879699187107033311
         # Simplified layout by @chrisjmccormick
-        self.qkvo_w = nn.Parameter(torch.empty(self.dim * 4, self.hdim))
+        self.qkvo_w = nn.Parameter(torch.empty(self.hdim * 4, self.dim))
         # label all modules for explicit optimizer grouping
         self.qkvo_w.label = "attn"
+        # NorMuon's multiplier from the stacked shape is 2 at hdim == dim: keep it
+        self.qkvo_w.lr_mul = 2 / max(1.0, 4 * self.hdim / self.dim) ** 0.5
 
         with torch.no_grad():
-            self.qkvo_w[: self.dim * 3].uniform_(-bound, bound)  # init QKV weights
-            self.qkvo_w[self.dim * 3 :].zero_()  # init O weights to zero
+            self.qkvo_w[: self.hdim * 3].uniform_(-bound, bound)  # init QKV weights
+            self.qkvo_w[self.hdim * 3 :].zero_()  # init O weights to zero
+        self.split = mirrored.ON
+        if self.split:  # Q, K, V, O^T of the even heads, of the odd
+            assert num_heads % 2 == 0
+            bound *= 2**0.5
+            self.qkvo_w = nn.Parameter(torch.empty(8, self.hdim // 2, dim // 2).uniform_(-bound, bound))
+            self.qkvo_w.data[3::4] = 0
+            self.qkvo_w.label, self.qkvo_w.lr_mul = "muon_attn", 2.0
 
         # sparse gated attention to enable context based no-op by @classiclarryd
         self.attn_gate = CastedLinear(16, num_heads)
@@ -942,12 +1205,19 @@ class CausalSelfAttention(nn.Module):
         self.attn_gate.weight.lr_mul = 0.1
 
         # only include gates on layers with value embeds used on forward pass
-        if layer_idx < min(5, args.num_layers // 2) or layer_idx >= args.num_layers - min(5, args.num_layers // 2):
+        if ve:
             self.value_embed_gate = CastedLinear(16, num_heads)
             self.value_embed_gate.weight.label = "value_embed_gate"
             self.value_embed_gate.weight.lr_mul = 0.1
 
-    def forward(self, x: Tensor, attn_args: AttnArgs):
+    def out(self, y, scale, project=True):
+        o = self.qkvo_w[self.hdim * 3 :].type_as(y)
+        # square, O is (output, input); narrower attention stacks it transposed
+        o = scale * (o if self.hdim == self.dim else o.T)
+        return linear.linear(y, o) if project else (y, o)
+
+    def forward(self, x: Tensor, attn_args: AttnArgs, project=True):
+        """project=False: the output before its projection, and that."""
         B, T = x.size(0), x.size(1)  # batch size, sequence length
         assert B == 1, "varlen sequences requires B == 1"
         assert T % 16 == 0
@@ -960,9 +1230,12 @@ class CausalSelfAttention(nn.Module):
             attn_args.bm_size,
         )
 
-        qkv = F.linear(x, sa_lambdas[0] * self.qkvo_w[: self.dim * 3].type_as(x)).view(
-            B, T, 3 * self.num_heads, self.head_dim
-        )
+        if self.split:
+            return self.halves(x, attn_args)
+        heads = lambda w: linear.linear(x, sa_lambdas[0] * w.type_as(x)).view(B, T, -1, self.head_dim)
+        # xsa out of the attention kernels reads v: project it on its own
+        apart = seqlens.backend == "triton" and attn_args.xsa is not None and not FUSED_XSA
+        qkv = heads(self.qkvo_w[: self.hdim * (2 if apart else 3)])
         gate = lambda: torch.sigmoid(self.attn_gate(x[..., : self.attn_gate.weight.size(-1)])).view(
             B, T, self.num_heads, 1
         )
@@ -973,18 +1246,23 @@ class CausalSelfAttention(nn.Module):
             )
         )
         if seqlens.backend == "triton":
-            # q/k norm, rotary, value embeddings and the output gate inside the attention kernels
-            assert attn_args.xsa is None, "xsa needs flex"
-            g = gate()
-            vg = None if ve is None else ve_gate()
-            y = medium_attention_qkv(
-                qkv, seqlens, bm_size, attn_scale, cos, sin, g,
-                None if ve is None else ve.view(B, T, self.num_heads, self.head_dim), vg,
-            )  # fmt: skip
-            return F.linear(
-                y.view(B, T, self.dim),
-                sa_lambdas[1] * self.qkvo_w[self.dim * 3 :].type_as(y),
-            )
+            # q/k norm, rotary and (without xsa) value embeddings and the output gate inside the attention kernels
+            if apart:
+                v = heads(self.qkvo_w[self.hdim * 2 : self.hdim * 3])
+                if ve is not None:
+                    v = v + ve_gate() * ve.view_as(v)
+                y = medium_attention_qkv(qkv, seqlens, bm_size, attn_scale, cos, sin, v=v)
+                y = self.exclusive(y, v, attn_args.xsa) * gate()
+            else:
+                g = gate()
+                vg = None if ve is None else ve_gate()
+                ve, *by = ve if isinstance(ve, tuple) else (ve, None, None, None)
+                y = medium_attention_qkv(
+                    qkv, seqlens, bm_size, attn_scale, cos, sin, g,
+                    None if ve is None else ve.view(B, -1, self.num_heads, self.head_dim), vg,
+                    a=None if attn_args.xsa is None else torch.tanh(attn_args.xsa).float(), by=by,
+                )  # fmt: skip
+            return self.out(y.view(B, T, self.hdim), sa_lambdas[1], project)
         q, k, v = qkv.chunk(3, dim=-2)
         q, k = norm(q), norm(k)  # QK norm @Grad62304977
         q, k = rotary(q, cos, sin), rotary(k, cos, sin)
@@ -993,20 +1271,73 @@ class CausalSelfAttention(nn.Module):
 
         y = medium_attention(q, k, v, seqlens, bm_size, attn_scale)
         y = y.view(B, T, self.num_heads, self.head_dim)
-        if attn_args.xsa is not None:  # drop the part of y along the token's own value (arXiv:2603.09078)
-            a = torch.tanh(attn_args.xsa).type_as(y).view(1, 1, self.num_heads, 1)
-            dot = (y * v).sum(-1, keepdim=True)
-            y = y - a * (dot / v.square().sum(-1, keepdim=True).clamp_min(1e-8)) * v
+        if attn_args.xsa is not None:
+            y = self.exclusive(y, v, attn_args.xsa)
         y = y * gate()
         y = y.contiguous().view(B, T, self.num_heads * self.head_dim)  # re-assemble all head outputs side by side
         # sa_lambdas[1] pre-multiplied to O @shenberg
-        return F.linear(y, sa_lambdas[1] * self.qkvo_w[self.dim * 3 :].type_as(y))
+        return self.out(y, sa_lambdas[1], project)
+
+    def halves(self, x, args):
+        """forward, split."""
+        (B, T, _), n, c = x.shape, self.num_heads // 2, args.seqlens
+        each = lambda v: v.view(B, -1, 2 * n, v.shape[-1] // (2 * n)).split(n, 2)  # noqa: E731
+        gate, none = each(torch.sigmoid(self.attn_gate(x[..., :16]))), (None, None)
+        ve, vg, by, xsa = none, none, (None,) * 3, none
+        if args.ve is not None:
+            table, *by = args.ve if isinstance(args.ve, tuple) else (args.ve, None, None, None)
+            ve, vg = each(table), each(2 * torch.sigmoid(self.value_embed_gate(x[..., :16])))
+        if args.xsa is not None:
+            xsa = args.xsa.split(n)
+        ys, ws = [], []
+        for i, h in enumerate(x.chunk(2, -1)):
+            w = self.qkvo_w[4 * i : 4 * i + 4].type_as(x)
+            qkv = F.linear(h, args.sa_lambdas[0] * w[:3].flatten(0, 1)).view(B, T, 3 * n, self.head_dim)
+            if c.backend == "triton":
+                y = medium_attention_qkv(
+                    qkv, c, args.bm_size, args.attn_scale, args.cos, args.sin, gate[i],
+                    None if ve[i] is None else ve[i].contiguous(), vg[i],
+                    a=None if xsa[i] is None else torch.tanh(xsa[i]).float(), by=by,
+                )  # fmt: skip
+            else:
+                q, k, v = qkv.chunk(3, dim=-2)
+                q, k = (rotary(norm(u), args.cos, args.sin) for u in (q, k))
+                if ve[i] is not None:
+                    v = v + vg[i] * ve[i]
+                y = medium_attention(q, k, v, c, args.bm_size, args.attn_scale).view(B, T, n, self.head_dim)
+                if xsa[i] is not None:
+                    y = self.exclusive(y, v, xsa[i])
+                y = y * gate[i]
+            ys.append(y.contiguous().view(B, T, n * self.head_dim))
+            ws.append(args.sa_lambdas[1] * w[3].T)
+        return torch.cat([F.linear(y, w) for y, w in zip(ys, ws)], -1)
+
+    def fused(self, blend, args):
+        """x, h = residual.mix(*blend), then x + forward(h) and its norm, split (model.attend)."""
+        x, y, x0, x2, *scalars = (v.flatten(0, 1) if v is not None and v.ndim == 3 else v for v in blend)
+        c = args.seqlens
+        assert c.backend == "triton" and args.xsa is not None and (args.ve is None or isinstance(args.ve, tuple))
+        ve, *by = args.ve or (None,) * 4
+        lo, hi = c.short_mask if args.bm_size == c.short_window else c.long_mask
+        w = self.qkvo_w.type_as(x).unflatten(0, (2, 4))
+        w = (args.sa_lambdas[0] * w[:, :3]).flatten(1, 2), args.sa_lambdas[1] * w[:, 3]
+        gates = self.attn_gate.weight.type_as(x), ve, None if ve is None else self.value_embed_gate.weight.type_as(x)
+        a = torch.tanh(args.xsa).float()
+        out = attend.Attend.apply(
+            x, y, x0, x2, *scalars, *w, *gates, a, args.cos, args.sin, lo, hi, *by, args.attn_scale
+        )  # fmt: skip
+        return [v[None] for v in out]
+
+    def exclusive(self, y, v, xsa):
+        """y without (tanh of xsa of) its part along the token's own value v (arXiv:2603.09078)."""
+        a = torch.tanh(xsa).type_as(y).view(1, 1, -1, 1)
+        dot = (y * v).sum(-1, keepdim=True)
+        return y - a * (dot / v.square().sum(-1, keepdim=True).clamp_min(1e-8)) * v
 
 
 class MLP(nn.Module):
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, hdim: int):
         super().__init__()
-        hdim = swiglu_hidden(dim)
         # Transposed layout to match attention weights; c_fc rows: gate then value
         self.c_fc = nn.Parameter(torch.empty(2 * hdim, dim))
         self.c_proj = nn.Parameter(torch.empty(hdim, dim))
@@ -1021,8 +1352,20 @@ class MLP(nn.Module):
         with torch.no_grad():
             self.c_fc.uniform_(-bound, bound)
             self.c_proj.zero_()  # zero init suggested by @Grad62304977
+        self.split = mirrored.ON
+        if self.split:  # [even or odd, as before, dim / 2]
+            for name in ("c_fc", "c_proj"):
+                w = getattr(self, name)
+                v = nn.Parameter(w.data.unflatten(0, (2, -1))[..., : dim // 2] * 2**0.5)
+                v.label, v.lr_mul = w.label, getattr(w, "lr_mul", 1.0)
+                setattr(self, name, v)
 
     def forward(self, x: Tensor):
+        if self.split:
+            f = mlp.Split.apply if mlp.FUSED and self.training else mlp.split_swiglu
+            return f(x.flatten(0, 1), self.c_fc.type_as(x), self.c_proj.type_as(x))[None]
+        if mlp.FUSED and self.training:
+            return mlp.swiglu(x[0], self.c_fc.type_as(x), self.c_proj.type_as(x))[None]
         a, b = F.linear(x, self.c_fc.type_as(x)).chunk(2, dim=-1)
         return F.linear(F.silu(a) * b, self.c_proj.T.type_as(x))
 
@@ -1088,6 +1431,16 @@ def _eager_block(module, x, attn_args, blend, ckpt=True):
     return torch.utils.checkpoint.checkpoint(run, x, attn_args, *blend, use_reentrant=False, context_fn=replay_context)
 
 
+def recall(h: Tensor, w: Tensor, same: Tensor):
+    """h [1 x T x dim] plus w[:, j - 1] times the game's position j before, channel by channel (Canon layers,
+    arXiv:2512.17351)."""
+    out, w = h, w.type_as(h)
+    for j in range(w.size(1)):
+        h = h.roll(1, 1) * same[None, :, None]
+        out = out + h * w[:, j]
+    return out
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -1095,14 +1448,19 @@ class Block(nn.Module):
         head_dim: int,
         num_heads: int,
         layer_idx: int,
-        moe: tuple | None = None,
+        moe: tuple | None,
+        hdim: int,
+        ve: bool | None,  # None: no attention
     ):
         super().__init__()
-        self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx)
+        self.attn = None if ve is None else CausalSelfAttention(dim, head_dim, num_heads, ve)
         self.layer_idx = layer_idx
-        self.mlp = MoE(dim, *moe) if moe else MLP(dim)
+        self.mlp = MoE(dim, *moe) if moe else MLP(dim, hdim)
         if isinstance(self.mlp, MoE):  # a checkpointed block's recompute keeps expanded briefly
             self.mlp.remat = not (CKPT == "eager" and layer_idx < CKPT_LAYERS)
+        # summed second moments of the attention's and the MLP's inputs (TrainingManager.watch)
+        self.register_buffer("attn_cov", None, persistent=False)
+        self.register_buffer("mlp_cov", None, persistent=False)
 
     def forward(self, x: Tensor, attn_args: AttnArgs, blend=None):
         if blend is None:
@@ -1111,8 +1469,30 @@ class Block(nn.Module):
         return _eager_block(self, x, attn_args, blend, ckpt=self.layer_idx < CKPT_LAYERS)
 
     def _forward(self, x: Tensor, attn_args: AttnArgs):
-        x = x + self.attn(norm(x), attn_args)
-        return x + self.mlp(norm(x))
+        c, same = attn_args.canon, attn_args.seqlens.same_previous
+        mix = lambda h, i: h if c is None else recall(h, c[:, i], same)
+        if self.attn is not None:
+            x = x + self.attn(mix(self.seen(norm(x), self.attn_cov), 0), attn_args)
+        return x + self.mlp(mix(self.seen(norm(x), self.mlp_cov), 1))
+
+    def fused(self, blend: tuple, attn_args: AttnArgs):
+        """_forward of residual.mix(*blend), its last sum left to the caller."""
+        assert attn_args.canon is None
+        if self.attn is not None and self.attn.split and linear.KERNEL:
+            x, h = self.attn.fused(blend, attn_args)
+        else:
+            x, h = residual.mix(*blend)
+            if self.attn is not None and self.attn.split:
+                x, h = residual.mix(x, self.attn(h, attn_args))
+            elif self.attn is not None:
+                x, h = residual.mix_linear(x, *self.attn(self.seen(h, self.attn_cov), attn_args, project=False))
+        return x, self.mlp(self.seen(h, self.mlp_cov))
+
+    def seen(self, h: Tensor, cov: Tensor | None):
+        if cov is not None and self.training:
+            s = h.detach()[0, ::16].float()
+            book_once(cov, s.mT @ s)
+        return h
 
 
 # -----------------------------------------------------------------------------
@@ -1140,6 +1520,9 @@ class GPT(nn.Module):
         model_dim: int,
         max_seq_len: int,
         moe: list,
+        mlp_hidden: int,
+        attn: range,
+        header: int = 0,
     ):
         super().__init__()
         self.num_layers = num_layers
@@ -1159,13 +1542,22 @@ class GPT(nn.Module):
 
         # token value embeddings by @KoszarskyB - inspired by @Grad62304977's value residual implementation following https://arxiv.org/abs/2410.17897
         # value embedding code simplification inspired by @ragulpr https://github.com/KellerJordan/modded-nanogpt/pull/78
-        self.value_embeds = nn.ModuleList([nn.Embedding(vocab_size, model_dim) for _ in range(min(5, num_layers // 2))])
+        n = min(5, len(attn) // 2)
+        self.value_embeds = nn.ModuleList([nn.Embedding(vocab_size, num_heads * head_dim) for _ in range(n)])
         for embed in self.value_embeds:
             nn.init.zeros_(embed.weight)
         for ve in self.value_embeds:
             ve.weight.label = "value_embed"
+        # 012 ... 012 structure on token value embeddings by @YouJiacheng, improved on @leloykun's U-net structure
+        # dropping first layer updates this to .12 ... 012; over the blocks with attention
+        self.ve_of = [None] * num_layers
+        for i, j in zip([*attn[:n], *attn[len(attn) - n :]], [*range(n), *range(n)]):
+            self.ve_of[i] = j
+        ve = [self.ve_of[i] is not None if i in attn else None for i in range(num_layers)]
         # per block: its MoE constructor arguments (model.arch.moe_dims), None for a dense MLP
-        self.blocks = nn.ModuleList([Block(model_dim, head_dim, num_heads, i, m) for i, m in enumerate(moe)])
+        self.blocks = nn.ModuleList(
+            [Block(model_dim, head_dim, num_heads, i, m, mlp_hidden, ve[i]) for i, m in enumerate(moe)]
+        )
         self.yarn = Yarn(head_dim, max_seq_len)
         self.lm_head = CastedLinear(model_dim, vocab_size)
         nn.init.normal_(self.lm_head.weight, mean=0, std=0.005)
@@ -1215,20 +1607,42 @@ class GPT(nn.Module):
 
         # start training with tied embed/lm_head
         self.split_embed = False
+        self.live = None  # the blocks that run so far (TrainingManager.grow; None: all)
 
         # the retired clock and Elo input tables' init draws, so every later init keeps its values
         for _ in range(2):
             torch.empty(64, model_dim).normal_()
         # Continuous clock features (use_feats): three raw-seconds channels -> 54 log-Fourier
-        # features -> model_dim, zero init; rows 54..63 pad dim 0 for optimizer sharding.
-        self.use_feats = False
+        # features -> model_dim, zero init; rows 54..63: the month's Fourier features (dates), else padding.
+        self.use_feats = self.dates = False
+        self.move_head = None  # model.movehead
+        self.loops, self.carry = nn.ModuleDict(), False  # block -> model.squarenet.NetLoop, arch net_carry
+        self.sight = False  # arch net_edges
+        self.skips = self.moves_in = True  # arch
+        self.moves = None  # model.moves
+        self.register_buffer("of", None, persistent=False)  # model.moves.table, for net_taps and net_past
+        self.looks = nn.ModuleDict()  # block -> model.looks.Look
+        self.times = nn.ModuleDict()  # block -> model.times.Time
+        self.memory = None  # model.memory
+        self.ve_x0 = None  # arch ve_x0
         self.feat_embed = nn.Embedding(64, model_dim)
         nn.init.zeros_(self.feat_embed.weight)
         self.feat_embed.weight.label = "embed2"
         self.feat_embed.weight.lr_mul = 75.0
         self.feat_embed.weight.wd_mul = 5.0
+        if header:  # header_fold's features -> model_dim at a game's first position, into the input and embed2
+            self.header_embed, self.header_embed2 = nn.Embedding(header, model_dim), nn.Embedding(header, model_dim)
+            nn.init.zeros_(self.header_embed.weight)
+            for embed in (self.header_embed, self.header_embed2):
+                embed.weight.label, embed.weight.lr_mul, embed.weight.wd_mul = "embed2", 75.0, 5.0
         self.board = None  # model.board branch, added at every position
         self.register_parameter("xsa_alphas", None)  # (layers, heads): arch xsa
+        self.register_parameter("canon", None)  # (dim, layers, attention or MLP, positions back): arch canon
+        self.register_parameter("logit_gain", None)  # (dim,): arch logit_gain
+        self.register_buffer("turn", None, persistent=False)  # token -> file-mirrored token: arch board_turn
+        self.turn_men = 32  # arch board_turn_men
+        self.register_buffer("homes", None, persistent=False)  # model.movehead.homes: --fused-loss
+        self.register_buffer("mirror", None, persistent=False)  # token -> rank-mirrored token: arch board_pov
 
     def train(self, mode=True):  # eval forwards skip the eager checkpoints that wait per block
         sync_params()
@@ -1240,7 +1654,9 @@ class GPT(nn.Module):
         seqlens: Tensor,
         schedule_cfg: ForwardScheduleConfig,
         feat_seq: Tensor | None = None,
+        targets: tuple | None = None,
     ):
+        """The logits; with targets (model.losses.losses' y, time, wdl, w), the summed losses instead."""
         assert input_seq.ndim == 1
         ws_short, ws_long = schedule_cfg.ws_short, schedule_cfg.ws_long
 
@@ -1249,7 +1665,8 @@ class GPT(nn.Module):
         skip_in = [i * self.num_layers // 16 for i in (2, 4, 6)]
         skip_out = [9 * self.num_layers // 16 + i for i in range(3)]
         x_backout = None
-        backout_layer = skip_out[-1]
+        # not the last block: x - backout_lambda x would leave the lambda to drift, at 1 to blow up the run
+        backout_layer = min(skip_out[-1], self.num_layers - 2)
 
         # set lambdas
         resid_lambdas = self.scalars[: 1 * self.num_layers]
@@ -1263,33 +1680,90 @@ class GPT(nn.Module):
         long_layers = {round(i * (self.num_layers - 1) / 15) for i in (0, 4, 11, 15)}
         bm_sizes = [(ws_long if i in long_layers else ws_short) * 128 for i in range(self.num_layers)]
 
+        if seqlens.fold is not None:
+            input_seq = input_seq[seqlens.fold]
+            feat_seq = None if feat_seq is None else feat_seq[seqlens.fold]
+        states, moved = seqlens.board, seqlens.moved
+        if self.mirror is not None:  # White to move: a move token here is Black's
+            white = states[:, 64] == 1
+            input_seq = torch.where(white, self.mirror[input_seq], input_seq)
+            states, moved = mover(states, moved)
+            if self.turn is not None:  # the move here was played from the position before
+                flipped = turned(states, self.turn_men)
+                states, moved = turn(states, moved, flipped)
+                input_seq = torch.where(flipped.roll(1) & seqlens.same_previous, self.turn[input_seq], input_seq)
+
+        played, input_seq = input_seq, input_seq if self.moves_in else torch.zeros_like(input_seq)
         # weight-tied: use lm_head.weight for embedding lookup (or separate embed after split)
-        if self.split_embed:
-            x = self.embed(input_seq)
-        else:
-            x = F.embedding(input_seq, self.lm_head.weight)
+        by = lookup.routes(input_seq, len(self.lm_head.weight))
+        x = lookup.embed(self.embed.weight if self.split_embed else self.lm_head.weight, input_seq, by)
         if self.use_feats and feat_seq is not None:
             t = feat_seq[:, : self.use_feats].float()
             v = torch.log1p(t.clamp(min=0))[..., None] / 10
             w = torch.pi * 2.0 ** torch.arange(8, device=t.device)
             f = torch.cat((torch.sin(v * w), torch.cos(v * w), v, torch.ones_like(v)), -1)
             f = (f * (t >= 0)[..., None]).flatten(1)  # absent values (-1) give zeros
+            if self.dates:
+                m = feat_seq[:, 3:].float() if feat_seq.size(1) > 3 else torch.full_like(t[:, :1], LAST_MONTH)
+                w = torch.pi * 2.0 ** torch.arange(4, device=t.device) / 120
+                m = torch.cat((torch.sin(m * w), torch.cos(m * w), m / 120, torch.ones_like(m)), 1) * (m >= 0)
+                f = torch.cat((f, m), 1)
             f = F.pad(f, (0, 64 - f.shape[1]))
             x = x + f.type_as(x) @ self.feat_embed.weight.type_as(x)
-        x = x + self.board(seqlens.board, x.dtype)
-        ve = [value_embed(input_seq) for value_embed in self.value_embeds]
-        # 012 ... 012 structure on token value embeddings by @YouJiacheng, improved on @leloykun's U-net structure
-        # dropping first layer updates this to .12 ... 012
-        ve = ve + [None] * (self.num_layers - 2 * len(ve)) + ve
-
+        if seqlens.heads is not None:
+            x = lookup.place(x, self.header_embed.weight.type_as(x), seqlens.heads)
+        elif seqlens.fold is not None:
+            x = x + seqlens.header.type_as(x) @ self.header_embed.weight.type_as(x)
+        board, squares, sees = self.board.features(states, x.dtype, moved)
+        if self.sight:
+            sees = sight(states, sees, self.board.table)
+        m = found = None  # the candidate moves' states; model.moves.Moves.candidates'
+        age = seqlens.same_previous.int()
+        age = age * (1 + age.roll(1))
+        past = age
+        for loop in self.loops.values():
+            if loop.taps:
+                at = torch.arange(len(age), device=age.device)
+                ply = at - torch.where(age == 0, at, 0).cummax(0).values
+                past = trails(paths(self.of[played].long(), True)[0], loop.taps[0].fade.size(1)), ply
+            if loop.keys or loop.past in ("carry", "follow"):
+                follow = loop.past == "follow" or loop.keys and len(loop.keys) > 2 and loop.keys[2]
+                past = age, *paths(self.of[played].long(), follow)
+            if loop.past in ("carry", "follow"):  # a game in pieces of 64 positions, for programs of even lengths
+                at = torch.arange(len(age), device=age.device)
+                at = (at - torch.where(age == 0, at, 0).cummax(0).values) % 64
+                past = torch.cat((torch.minimum(age, at)[:, None], *past[1:]), 1).to(torch.uint8)
+        if self.moves is not None:
+            found = self.moves.candidates(states, sees[0] if self.sight else sees, x.dtype, age, played)
+        x = x + self.board.project(board, self.board.output, states)
         # smear token embed forward 1 position @classiclarryd
         smear_gate_out = smear_lambda * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1] * seqlens.same_previous[1:, None]])
         x = x0 = norm(x[None])
-        x02 = norm(self.embed2(input_seq)[None])
+        tables = by is not None and FUSED_XSA and seqlens.backend == "triton"  # the attention kernels look them up
+        tables = tables and self.ve_x0 is None
+        ve = [
+            (e.weight, input_seq, *by) if tables else lookup.embed(e.weight, input_seq, by) for e in self.value_embeds
+        ]
+        if self.ve_x0 is not None:
+            ve = [v + F.linear(x0[0], w.type_as(x0)) for v, w in zip(ve, self.ve_x0)]
+        ve = [None if j is None else ve[j] for j in self.ve_of]
+        x02 = None
+        if self.skips:
+            x02 = lookup.embed(self.embed2.weight, input_seq, by)
+            if seqlens.heads is not None:
+                x02 = lookup.place(x02, self.header_embed2.weight.type_as(x02), seqlens.heads)
+            elif seqlens.fold is not None:
+                x02 = x02 + seqlens.header.type_as(x02) @ self.header_embed2.weight.type_as(x02)
+            if self.board.second_output is not None:
+                x02 = x02 + self.board.project(board, self.board.second_output, states)
+            if self.memory is not None:
+                x02 = x02 + self.memory(states, input_seq, seqlens.same_previous)
+            x02 = norm(x02[None])
 
         cos, sin = self.yarn.cos, self.yarn.sin
-        skip_idx = 0
+        skip_idx, last = 0, None
+        fused, y = residual.FUSED and self.training, None  # y: the last block's MLP, x then without it
         for i in range(self.num_layers):
             attn_args = AttnArgs(
                 ve=ve[i],
@@ -1300,8 +1774,9 @@ class GPT(nn.Module):
                 sin=sin,
                 attn_scale=self.yarn.attn_scale,
                 xsa=None if self.xsa_alphas is None else self.xsa_alphas[i],
+                canon=None if self.canon is None else self.canon[:, i],
             )
-            if i in skip_out:
+            if self.skips and i in skip_out:
                 skip_gate_out = (
                     torch.sigmoid(skip_lambdas[skip_idx])
                     * 2
@@ -1309,25 +1784,78 @@ class GPT(nn.Module):
                 )
                 skip_idx += 1
                 x = x + skip_gate_out * skip_connections.pop()
-            if CKPT == "eager" and self.training:  # the blend runs (and is recomputed) in the block
+            if y is not None and (i in self.board.inject or str(i) in self.board.loops or str(i) in self.loops):
+                x, y = x + y, None
+            for j, w in zip(self.board.inject, self.board.extra):
+                if i == j:
+                    x = x + self.board.project(board, w, states)
+            if str(i) in self.board.loops:
+                gain, squares = self.board.loops[str(i)](x[0], squares, sees, states)
+                x = x + gain
+            if str(i) in self.loops:
+                loop = self.loops[str(i)]
+                gain, last = loop(x[0], board, states, sees, last, past)
+                if self.moves is not None:
+                    last, m, more = self.moves.inside[str(i)](last, m, norm(x[0]), *found[:4])
+                    gain = gain + more
+                if loop.past == "mix":
+                    last = loop.recall(last, age)
+                if str(i) in self.times:
+                    last = self.times[str(i)](last, seqlens.documents)
+                x, last = x + gain, last if self.carry else None
+            if str(i) in self.looks:
+                gain, last = self.looks[str(i)](x[0], last)
+                x = x + gain * states[:, 67:68].type_as(x)
+            live = self.live is None or i in self.live
+            if CKPT == "eager" and self.training and live:  # the blend runs (and is recomputed) in the block
                 x = self.blocks[i](x, attn_args, blend=(x0, x02, resid_lambdas[i], x0_lambdas[i]))
-            elif i == 0:
-                x = (resid_lambdas[0] + x0_lambdas[0, 0]) * x + x0_lambdas[0, 1] * x02
-                x = self.blocks[i](x, attn_args)
+            elif fused and live:
+                blend = (x0, x02, resid_lambdas[i], x0_lambdas[i]) if self.skips else (None, None, resid_lambdas[i], None)
+                x, y = self.blocks[i].fused((x, y, *blend), attn_args)
             else:
-                x = resid_lambdas[i] * x + x0_lambdas[i, 0] * x0 + x0_lambdas[i, 1] * x02
-                x = self.blocks[i](x, attn_args)
-            if i in skip_in:
-                skip_connections.append(x)
+                if y is not None:
+                    x, y = x + y, None
+                if not self.skips:
+                    x = resid_lambdas[i] * x
+                elif i == 0 and "0" not in self.loops:
+                    x = (resid_lambdas[0] + x0_lambdas[0, 0]) * x + x0_lambdas[0, 1] * x02
+                else:
+                    x = resid_lambdas[i] * x + x0_lambdas[i, 0] * x0 + x0_lambdas[i, 1] * x02
+                if live:
+                    x = self.blocks[i](x, attn_args)
+            if self.skips and i in skip_in:
+                skip_connections.append(x if y is None else x + y)
             if i == backout_layer:
-                x_backout = x
+                x_backout = x if y is None else x + y
+        if y is not None:
+            x = x + y
 
         # back out contributions from first 2/3 layers that are only required for downstream context and not direct prediction
-        x -= backout_lambda * x_backout
+        x = x - backout_lambda * x_backout
         x = norm(x)
 
+        carried = (last, self.moves, m, found) if isinstance(self.move_head, NetHead) else ()
+        if targets is not None:
+            assert self.logit_gain is None
+            z = F.linear(x[0], self.lm_head.weight[losses.FIRST : losses.FIRST + losses.COLS].type_as(x))
+            if isinstance(self.move_head, (SquareHead, NetHead)):
+                return self.move_head.losses(z, x[0], board, states, sees, *carried, self.homes, *targets)
+            head = (None, None) if self.move_head is None else self.move_head.products(x[0], board, states)
+            return losses.losses(z, *head, self.homes, *targets)
         logits = self.lm_head(x)
-        return 23 * torch.sigmoid((logits + 5) / 7.5)
+        if self.move_head is not None:
+            more = (sees, *carried) if isinstance(self.move_head, (SquareHead, NetHead)) else ()
+            logits = logits + self.move_head(x[0], board, states, *more)
+        if self.logit_gain is not None:
+            logits = logits * (1 + x @ self.logit_gain.type_as(x))[..., None]
+        logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+        if self.mirror is not None and not self.training:  # training maps its targets instead (network.mover_moves)
+            if self.turn is not None:
+                logits = torch.where(flipped[None, :, None], logits[..., self.turn], logits)
+            logits = torch.where(white[None, :, None], logits, logits[..., self.mirror])
+        if seqlens.fold is not None and not self.training:  # scoring: back to the rows' positions
+            logits = logits[:, seqlens.unfold]
+        return logits
 
 
 # -----------------------------------------------------------------------------
@@ -1370,11 +1898,14 @@ class TrainingManager:
             "board",
             "router",
             "xsa",
+            "canon",
         ]
         scalar_labels = ["scalars"]
         muon_labels = ["attn_gate", "value_embed_gate", "attn", "mlp", "mlp_proj"]
-        muon_labels += ["moe", "moe_up", "mlp_shared", "mlp_shared_up"]
-        self.moe = [m for m in model.modules() if isinstance(m, MoE)]
+        muon_labels += ["move_read", "move_square", "move_share"]
+        muon_labels += ["moe", "moe_up", "mlp_shared", "mlp_shared_up", "moe_latent"]
+        muon_labels += [p.label for p in model.parameters() if getattr(p, "label", "").startswith("muon_")]
+        self.moe = self.running = [m for m in model.modules() if isinstance(m, MoE)]
         adam_params = [p for p in model.parameters() if getattr(p, "label", None) in adam_labels]
         scalar_params = [p for p in model.parameters() if getattr(p, "label", None) in scalar_labels]
         muon_params = [
@@ -1414,6 +1945,59 @@ class TrainingManager:
         # NorMuon (expert shards first) before Adam: the backward's last reduces, Adam's embedding grads, finish
         # under the NorMuon steps instead of stalling the first Adam step (disjoint parameters, the same updates)
         self.reverse = False
+        self.batch_stats = False  # every MoE layer's routing sums reduced together (model.moe.reduce_stats)
+        self.damping, self.watched = 0.0, []  # watch: (second moment, the matrices reading its input)
+
+    def watch(self, damping):
+        """Newton-Muon (arXiv:2604.01472): whiten by their inputs the grads of the matrices that read the residual
+        stream, G (C + damping I)^-1 before the polar factor, C the inputs' second moment at mean eigenvalue 1.
+        Each rank estimates C on its own tokens, for the matrices it owns."""
+        self.damping = damping
+        for b in self.model.blocks:
+            m = b.mlp
+            ups = [m.up] + [m.shared_up] * m.shared if isinstance(m, MoE) else [m.c_fc]
+            for name, params in (("attn_cov", [] if b.attn is None else [b.attn.qkvo_w]), ("mlp_cov", ups)):
+                params = [p for p in params if getattr(p, "local", False) or p.owner == dist.get_rank()]
+                if params:
+                    setattr(b, name, torch.zeros([params[0].shape[-1]] * 2, device=device))
+                    self.watched.append((getattr(b, name), params))
+
+    @torch.no_grad()
+    def whiten(self):
+        for cov, params in self.watched:
+            c = cov * (len(cov) / cov.trace())
+            c.diagonal().add_(self.damping)
+            inv = torch.cholesky_inverse(torch.linalg.cholesky_ex(c)[0])
+            for p in params:
+                p.input_inv = inv
+            cov.mul_(0.5)
+
+    def grow(self, n):
+        """Run only n evenly spaced blocks from now on (None: all), the rest identities, as a fresh block is."""
+        layers = self.model.num_layers
+        self.model.live = None if n is None else tuple(sorted({round(i * (layers - 1) / (n - 1)) for i in range(n)}))
+        for i, b in enumerate(self.model.blocks):
+            idle = n is not None and i not in self.model.live
+            for p in b.parameters():
+                p.idle = idle
+            if isinstance(b.mlp, MoE):
+                b.mlp.idle = idle
+        self.running = [m for m in self.moe if not m.idle]
+
+    @torch.no_grad()
+    def discard(self):
+        """Forget the backwards since the last step: gradients, routing sums."""
+        _drain()
+        expert_shard.reset()
+        for p in self.model.parameters():
+            p.grad, p.fresh, p.part, p.total = None, True, None, None
+            if getattr(p, "main_grad", None) is not None:
+                p.main_grad.zero_()
+        for m in self.moe:
+            for t in (m.load, m.hist, *([m.mu_sum] if m.center else [])):
+                t.zero_()
+        for cov, _ in self.watched:
+            cov.zero_()
 
     def get_forward_args(self):
         return ForwardScheduleConfig(mtp_weights=self.mtp_weights, ws_short=self.ws_short, ws_long=self.ws_long)
@@ -1425,25 +2009,54 @@ class TrainingManager:
         """Before the last micro-batch: the Adam optimizers reduce grads on the steps they take."""
         self.adam_opt.should_sync = self.scalar_opt.should_sync = self.adam_every or step % 2 == 1
 
-    def step_optimizers(self, step: int):
-        step_lr = self.schedule.lr(step, self.decay_start, self.end_step)
+    def step_optimizers(self, step: int, tick: int | None = None, split: int = 1, last: bool = True):
+        """split: one of so many optimizer steps of this training step, the tick-th of the run."""
+        tick = step if tick is None else tick
+        step_lr = self.schedule.lr(step, self.decay_start, self.end_step) / split**0.5
         muons = [opt for opt in self.optimizers if isinstance(opt, NorMuon)]
+        if self.muon_opt.flat:
+            self.muon_opt.begin()
+        if self.batch_stats and self.running:
+            end_stats = reduce_stats(self.running)
+        if self.damping and tick % 8 == 0:
+            self.whiten()
         for group in (g for opt in muons for g in opt.param_groups):
-            group["momentum"] = self.schedule.momentum(step)
+            expert = group["params"][0].label in ("moe", "moe_up")
+            group["momentum"] = self.schedule.momentum(step, self.end_step, expert)
 
-        for opt in self.optimizers[:: -1 if self.reverse else 1]:
+        order = [(opt, None) for opt in self.optimizers[:: -1 if self.reverse else 1]]
+        if self.reverse and FUSED_OPTIM and muons[-1].local and len(muons[-1].param_groups) == 2:
+            # expert shards' updates need no collective: some while the others' grads come in, some while their weights go out
+            order = [(muons[-1], [0]), *order[1:], (muons[-1], [1])]
+        for opt, only in order:
             # Adam on odd steps only, unless adam_every
-            if opt in muons or self.adam_every or step % 2 == 1:
+            if opt in muons or self.adam_every or tick % 2 == 1:
+                if self.model.live is not None and opt not in muons:  # idle parameters step too, on zero gradients:
+                    for p in (p for g in opt.param_groups for p in g["params"]):  # one compiled step
+                        if p not in opt._reduce_scatter_futures:
+                            p.grad = torch.zeros_like(p)
+                            opt._sync_gradient(p)
                 for group in opt.param_groups:
                     group["lr"] = group["initial_lr"] * step_lr
-                opt.step()
+                if opt in muons:
+                    opt.step(only)
+                else:
+                    opt.fused() if FUSED_OPTIM else opt.step()
+                if opt in muons and opt.local and only != [0]:
+                    expert_shard.publish()
                 opt.zero_grad(set_to_none=True)
         self.adam_opt.should_sync = self.scalar_opt.should_sync = False
 
-        for m in self.moe:
-            m.rebalance()
+        if router.FUSED and self.batch_stats and len({m.center for m in self.running}) == 1:
+            rebalance(self.running, *end_stats(copy=False))
+        else:
+            if self.batch_stats and self.running:
+                end_stats()
+            for m in self.running:
+                m.rebalance(reduce=not self.batch_stats)
 
-        if step == self.split_step:
+        if step == self.split_step and last:
+            sync_params(-1)
             self.adam_opt.copy_lm_to_embed()
             self.model.split_embed = True
 

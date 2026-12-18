@@ -33,11 +33,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import chess
-import torch
+import numpy as np
 
-from .engine import TIME, WDL, Game
+from .engine import Game
 from .llm import Reply, Writer, locked, model
-from .tokens import MOVE_ID
 
 log = logging.getLogger(__name__)
 
@@ -471,15 +470,13 @@ class Chatter:
         g = self.game
         g.update(moves, None if w is None else w / 1000, None if b is None else b / 1000)
         try:
-            z = g.sync().double()
+            legal, lp, word = g.position()
         except OverflowError:
             return
-        legal = [m.uci() for m in g.board.legal_moves]
-        p = torch.softmax(z[[MOVE_ID[u] for u in legal]], 0).tolist() if legal else []
-        wdl = torch.softmax(z[WDL], 0).tolist()
+        wdl = word["wdl"].tolist()
         if g.board.turn != self.white:  # the head speaks for the side to move
             wdl.reverse()
-        self.views[len(moves)] = View(dict(zip(legal, p)), tuple(wdl), median_think(z))
+        self.views[len(moves)] = View(dict(zip(legal, np.exp(lp).tolist())), tuple(wdl), median_think(word["time"]))
 
     def ply(self, t, j, did, before):
         """Move j's line (what it did, how it felt); a moment for a remark kind it brings up."""
@@ -831,9 +828,9 @@ def wdl(x):
     return "/".join(f"{100 * p:.0f}" for p in x)
 
 
-def median_think(z):
-    """The median of the think-time head, seconds (engine.Game.think's bins)."""
-    b = int((torch.softmax(z[TIME], 0).cumsum(0) < 0.5).sum())
+def median_think(time):
+    """The median of the think-time head, seconds (behaviour.think's bins)."""
+    b = int((np.cumsum(time) < 0.5).sum())
     return float(b) if b < 16 else 16 * math.exp((b - 16) / 7.06)
 
 

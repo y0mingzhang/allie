@@ -179,16 +179,15 @@ def main():
     )
     logging.getLogger("allie.lichess.chat").setLevel(logging.INFO)
 
-    from allie.lichess.cli import model
+    from allie.lichess import cli
     from allie.lichess.config import load
-    from allie.lichess.engine import Engine
 
     config = load(a.config)
     config.chat.enabled, config.chat.llm, config.chat.gap, config.chat.typing = True, a.llm, 0.0, 0.0
     if a.ledger:
         config.chat.ledger = a.ledger
     config.chat.recent_file = a.recent or tempfile.mktemp(suffix=".json")
-    engine = Engine(model(config))
+    engine = cli.engine(config)
     llm = chat.model(config.chat)
     for i, spec in enumerate(a.games):
         path, *rest = spec.split(":")
@@ -236,7 +235,6 @@ def main():
             print(f"\n--- turn {j} ---\n{turn}")
     if usage := getattr(llm, "usage", None):
         print("\nAPI usage:", usage)
-    engine.close()
 
 
 if __name__ == "__main__":

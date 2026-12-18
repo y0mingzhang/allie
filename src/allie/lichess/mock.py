@@ -16,18 +16,7 @@ from queue import Empty, Queue
 
 import chess
 
-
-def speed(base, inc):
-    t = base + 40 * inc
-    for limit, name in (
-        (29, "ultraBullet"),
-        (179, "bullet"),
-        (479, "blitz"),
-        (1499, "rapid"),
-    ):
-        if t < limit:
-            return name
-    return "classical"
+from .behaviour import speed
 
 
 class MockGame:

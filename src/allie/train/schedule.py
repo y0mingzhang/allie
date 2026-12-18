@@ -14,11 +14,17 @@ class Schedule:
     plateau: float = 2.0
     final_lr: float = 0.1
     decay_shape: str = "linear"
+    power: float = 1.0  # linear decay raised to this power: above 1, more of it early
+    momentum_end: float = 0.95  # Muon's, risen from 0.85 over momentum_rise of the run (0: over warmup)
+    momentum_rise: float = 0.0
+    expert_memory: float = 1.0  # routed experts see k / E of the tokens: their momentum's horizon, times this
 
     def validate(self):
         assert self.decay_shape in ("linear", "cosine")
         assert self.warmup_steps > 0 and self.mtp_steps >= 0  # 0: no multi-token loss
         assert self.split_step >= self.mtp_steps and self.split_step % 2 == 1
+        assert self.power > 0 and self.expert_memory > 0
+        assert 0 <= self.momentum_end < 1 and 0 <= self.momentum_rise <= 1
         assert self.batch_rows > 0 and 0 < self.final_lr < self.plateau
 
     def lr(self, step, decay_start=-1, end_step=None):
@@ -30,12 +36,17 @@ class Schedule:
                 return self.final_lr + (self.plateau - self.final_lr) * 0.5 * (
                     1 + math.cos(math.pi * min(1.0, fraction))
                 )
+            if self.power != 1:
+                fraction = 1 - max(0.0, 1 - fraction) ** self.power
             return self.plateau + (self.final_lr - self.plateau) * min(1.0, fraction)
         return self.plateau * min(1.0, (step + 1) / self.warmup_steps)
 
-    def momentum(self, step):
-        """Muon momentum, 0.85 -> 0.95 over warmup."""
-        return 0.85 + 0.10 * min(1.0, step / self.warmup_steps)
+    def momentum(self, step, end_step=None, expert=False):
+        """Muon momentum."""
+        rise = 0.10 if self.momentum_end == 0.95 else self.momentum_end - 0.85
+        over = self.momentum_rise * end_step if self.momentum_rise else self.warmup_steps
+        m = 0.85 + rise * min(1.0, step / over)
+        return 1 - (1 - m) / self.expert_memory if expert and self.expert_memory != 1 else m
 
     def mtp(self, step):
         if self.mtp_steps == 0:

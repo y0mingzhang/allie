@@ -102,53 +102,70 @@ pub fn vocab() -> &'static Vocab {
     VOCAB.get_or_init(Vocab::build)
 }
 
-/// The board state after a move token (tokens.advance, with board_encode.cpp's checks). The move
-/// must be legal; only the checks cheap enough for the encoder are made.
-pub fn advance(b: &mut [u8; 68], token: i64) -> Result<(), &'static str> {
-    let [fr, to, promotion] = vocab().entry(token)?;
-    let (fr, to) = (fr as usize, to as usize);
-    if b[67] != 1 {
-        return Err("not inside a game");
-    }
-    let white = b[64] != 0;
-    let piece = b[fr];
-    if piece == 0 || (piece <= 6) != white {
-        return Err("no piece of the side to move on the from square");
-    }
-    let captured = b[to];
-    if captured != 0 && (captured <= 6) == white {
-        return Err("captures an own piece");
-    }
-    let kind = (piece - 1) % 6 + 1;
-    let ep = if b[66] != 0 { b[66] as usize - 1 + if white { 40 } else { 16 } } else { usize::MAX };
-    if kind == 1 && to == ep && captured == 0 && fr % 8 != to % 8 {
-        let victim = if white { to - 8 } else { to + 8 };
-        if b[victim] != if white { 7 } else { 1 } {
-            return Err("no pawn to take en passant");
-        }
-        b[victim] = 0;
+/// The board after move m (0 to 1967), legal or not, in place (allie.lichess.reference's `play`), and whether a man of the mover's goes
+/// where none of his nor a king stands.
+pub fn play(b: &mut [u8; 68], m: usize) -> bool {
+    let [fr, to, up] = vocab().table[m].map(|v| v as usize);
+    let (white, man, there) = (b[64] != 0, b[fr], b[to]);
+    let his = |m: u8| m > 0 && (m <= 6) == white;
+    let (pawn, king, far) = (matches!(man, 1 | 7), matches!(man, 6 | 12), fr.abs_diff(to));
+    if pawn && there == 0 && fr % 8 != to % 8 {
+        b[if white { to.saturating_sub(8) } else { (to + 8).min(63) }] = 0;
     }
     b[fr] = 0;
-    b[to] = if promotion != 0 { promotion + if white { 0 } else { 6 } } else { piece };
-    if kind == 6 {
+    b[to] = if up > 0 { up as u8 + if white { 0 } else { 6 } } else { man };
+    if king && far == 2 {
+        let rook = if to > fr { (to + 1).min(63) } else { to.saturating_sub(2) };
+        b[(fr + to) / 2] = b[rook];
+        b[rook] = 0;
+    }
+    if king {
         b[65] &= if white { 12 } else { 3 };
-        if fr.abs_diff(to) == 2 {
-            let rook = if to > fr { to + 1 } else { to - 2 };
-            if b[rook] != if white { 4 } else { 10 } {
-                return Err("no rook to castle with");
-            }
-            b[(fr + to) / 2] = b[rook];
-            b[rook] = 0;
-        }
     }
     for (square, right) in [(0, 2), (7, 1), (56, 8), (63, 4)] {
         if fr == square || to == square {
             b[65] &= 15 ^ right;
         }
     }
-    b[66] = if kind == 1 && fr.abs_diff(to) == 16 { (to % 8 + 1) as u8 } else { 0 };
-    b[64] = !white as u8;
+    b[66] = if pawn && far == 16 { (to % 8 + 1) as u8 } else { 0 };
+    (b[64], b[67]) = (!white as u8, 1);
+    his(man) && !his(there) && !matches!(there, 6 | 12)
+}
+
+/// The board state after a move token (tokens.advance, with board_encode.cpp's checks). The move
+/// must be legal; only the checks cheap enough for the encoder are made.
+pub fn advance(b: &mut [u8; 68], token: i64) -> Result<(), &'static str> {
+    let [fr, to, _] = vocab().entry(token)?.map(|v| v as usize);
+    if b[67] != 1 {
+        return Err("not inside a game");
+    }
+    let (white, man, there) = (b[64] != 0, b[fr], b[to]);
+    let his = |m: u8| m > 0 && (m <= 6) == white;
+    if !his(man) {
+        return Err("no piece of the side to move on the from square");
+    }
+    if his(there) {
+        return Err("captures an own piece");
+    }
+    if matches!(man, 1 | 7) && there == 0 && fr % 8 != to % 8 {
+        let (ep, victim) = if white { (39 + b[66] as usize, to.wrapping_sub(8)) } else { (15 + b[66] as usize, to + 8) };
+        if b[66] == 0 || to != ep || b[victim] != if white { 7 } else { 1 } {
+            return Err("no pawn to take en passant");
+        }
+    }
+    if matches!(man, 6 | 12) && fr.abs_diff(to) == 2 {
+        let rook = if to > fr { to + 1 } else { to.wrapping_sub(2) };
+        if b.get(rook) != Some(&if white { 4 } else { 10 }) {
+            return Err("no rook to castle with");
+        }
+    }
+    play(b, (token - MOVE_START) as usize);
     Ok(())
+}
+
+/// The squares where two boards differ.
+pub fn changed(a: &[u8; 68], b: &[u8; 68]) -> u64 {
+    (0..64).fold(0, |m, s| m | ((a[s] != b[s]) as u64) << s)
 }
 
 /// The board state at every prefix position of a token sequence: START for the header tokens, then one
@@ -369,6 +386,17 @@ fn advance_board<'py>(py: Python<'py>, state: &[u8], token: i64) -> PyResult<Bou
     Ok(PyBytes::new_bound(py, &b))
 }
 
+/// The board after move `m`, legal or not, and whether a man of the mover's can stand there.
+#[pyfunction]
+fn play_board<'py>(py: Python<'py>, state: &[u8], m: usize) -> PyResult<(Bound<'py, PyBytes>, bool)> {
+    let mut b: [u8; 68] = state.try_into().map_err(|_| err("board state must be 68 bytes"))?;
+    if m >= vocab().table.len() {
+        return Err(err("not a move"));
+    }
+    let ok = play(&mut b, m);
+    Ok((PyBytes::new_bound(py, &b), ok))
+}
+
 #[pyfunction]
 fn encode_boards<'py>(py: Python<'py>, tokens: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray2<u8>>> {
     let out = match tokens.extract::<PyReadonlyArray1<i64>>() {
@@ -384,6 +412,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Position>()?;
     m.add_function(wrap_pyfunction!(moves, m)?)?;
     m.add_function(wrap_pyfunction!(advance_board, m)?)?;
+    m.add_function(wrap_pyfunction!(play_board, m)?)?;
     m.add_function(wrap_pyfunction!(encode_boards, m)?)?;
     m.add("MOVE_START", MOVE_START)?;
     m.add("HEADER", HEADER)?;

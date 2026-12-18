@@ -1,4 +1,5 @@
 """Every number the video shows, measured or read from its source, into data.json with a source note each.
+It runs at commit 53e4de8f, the last with Allie 2.1's bot.
 
     ALLIE_DATA=... python measure.py [sources aggregates position]   # CPU node, 16 cores, 32 GB, minutes
 

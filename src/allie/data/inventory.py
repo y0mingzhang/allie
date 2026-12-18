@@ -23,6 +23,9 @@ recipe INVENTORY {disk|full} TOKENS LABEL KIND [KEY=VALUE ...]
                               (s=inf: flat), capped; format slices ~ supply^(1-f);
                               ultrabullet, correspondence at the pool-average rate; engine a
                               fixed share of the tokens
+      shares share= engine= cap=8 other=1  token shares per format x Elo band (share =
+                              fmt:p,p,p,p/... over the bands below), capped, flat within a cell;
+                              ultrabullet, correspondence at other x the pool-average rate
       hand cells= otb= engine= relative weights per format x Elo band (cells =
                               fmt:w,w,w,w/... over <1400, 1400-2000, 2000-2400, >=2400),
                               OTB x otb, engine a fixed share
@@ -248,17 +251,18 @@ def passcap(pool, total, cap=1.0):
     return w
 
 
-def slices(budget, supply, f, cap):
-    """Format slices ~ supply^(1-f), each at most cap passes, the excess spread over the others."""
-    out, free = {}, dict(supply)
+def slices(budget, supply, share, cap):
+    """The budget in slices ~ share, each at most cap passes of its supply, the excess spread over the others."""
+    out, free = {}, dict(share)
     while free:
-        share = {k: s ** (1 - f) for k, s in free.items()}
         left = budget - sum(out.values())
-        full = {k for k in free if left * share[k] / sum(share.values()) > cap * free[k]}
+        full = {k for k in free if left * free[k] / sum(free.values()) > cap * supply[k]}
         if not full:
-            return out | {k: left * share[k] / sum(share.values()) for k in free}
-        out |= {k: cap * free.pop(k) for k in full}
-    raise AssertionError(f"every format capped: {sum(out.values()):.4g} < {budget:.4g}")
+            return out | {k: left * free[k] / sum(free.values()) for k in free}
+        for k in full:
+            out[k] = cap * supply[k]
+            del free[k]
+    raise AssertionError(f"every slice capped: {sum(out.values()):.4g} < {budget:.4g}")
 
 
 def elo(pool, total, s, f, engine, cap=8.0):
@@ -273,7 +277,7 @@ def elo(pool, total, s, f, engine, cap=8.0):
         w[pool.engine] = engine * T / pool.supply[pool.engine].sum()
         budget = T * (1 - engine) - r * pool.supply[other].sum()
         sup = {k: pool.supply[(pool.fmt == k) & ~pool.engine].sum() for k in EVAL}
-        for k, want in slices(budget, sup, f, cap).items():
+        for k, want in slices(budget, sup, {k: x ** (1 - f) for k, x in sup.items()}, cap).items():
             m = (pool.fmt == k) & ~pool.engine
             rule = lambda e0: np.minimum(cap, 2.0 ** ((pool.elo[m] - e0) / s))
             if np.isinf(s):
@@ -282,6 +286,24 @@ def elo(pool, total, s, f, engine, cap=8.0):
             assert cap * pool.supply[m].sum() >= want, f"format {k} short"
             e0 = bisect(lambda e0: -(pool.supply[m] * rule(e0)).sum(), -want, -5000, 10000)
             w[m] = rule(e0)
+    return w
+
+
+def shares(pool, total, share, engine, cap=8.0, other=1.0):
+    engine, cap, rate = float(engine), float(cap), float(other)
+    share = {(int(x[0]), b): float(p) for x in share.split("/") for b, p in enumerate(x[2:].split(","))}
+    human = pool.supply[~pool.engine].sum()
+    other = np.isin(pool.fmt, OTHER) & ~pool.engine
+    cell = {k: (pool.fmt == k[0]) & (pool.band == k[1]) & ~pool.engine for k in share}
+    sup = {k: pool.supply[m].sum() for k, m in cell.items()}
+    w = np.zeros(len(pool.code))
+    for _ in range(5):
+        T = pool.drawn(total, w) if w.any() else total
+        w = np.where(other, rate * T / human, 0.0)
+        w[pool.engine] = engine * T / pool.supply[pool.engine].sum()
+        budget = T * (1 - engine) - rate * T / human * pool.supply[other].sum()
+        for k, want in slices(budget, sup, share, cap).items():
+            w[cell[k]] = want / sup[k]
     return w
 
 
@@ -373,7 +395,7 @@ def recipe(inv_path, basis, tokens, label, kind, *kv):
     raw = Path(inv_path).read_bytes()
     pool, total = Pool(json.loads(raw), basis), float(tokens)
     args = dict(x.split("=", 1) for x in kv)
-    w = dict(passcap=passcap, elo=elo, hand=hand, topup=topup, anneal=anneal)[kind](pool, total, **args)
+    w = dict(passcap=passcap, elo=elo, shares=shares, hand=hand, topup=topup, anneal=anneal)[kind](pool, total, **args)
     keep = pool.games > 0
     assert np.isfinite(w).all() and (w >= 0).all()
     got = pool.supply @ w / pool.drawn(total, w)

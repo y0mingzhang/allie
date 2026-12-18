@@ -108,25 +108,28 @@ def patch():
         acc = mm(gated(dy, gates, order), w[experts(offsets)]).to(dy.dtype).float()
         a, b = pre.float().chunk(2, -1)
         s = torch.sigmoid(a)
-        return torch.cat((acc * b * s * (a * (1 - s) + 1), acc * a * s), -1).to(pre.dtype)
+        return torch.cat((acc * b * s * (a * (1 - s) + 1), acc * a * s), -1).to(pre.dtype), None
 
-    def scatter(x, w, se, order, h, rows=None):
+    def scatter(x, w, se, order, h, rows=None, op=None):
         if rows is not None:
             x, se = x[rows], se[rows]
         out = x.new_empty(order.numel(), w.shape[-1])
         out[order] = mm(x, w[se]).to(x.dtype)
         return out
 
-    def down_wgrad(dy, y, gates, order, offsets):
-        g = gated(dy, gates, order).float()
-        out = torch.zeros(len(offsets), y.shape[1], dy.shape[1])
-        out.index_add_(0, experts(offsets), y.float()[:, :, None] * g[:, None])
-        return out.to(dy.dtype)
+    def put(v, out, add):
+        return v if out is None else out.add_(v) if add else out.copy_(v)
 
-    def up_wgrad(dpre, x, order, offsets, k):
-        out = torch.zeros(len(offsets), dpre.shape[1], x.shape[1])
+    def down_wgrad(dy, y, gates, order, offsets, out=None, add=False):
+        g = gated(dy, gates, order).float()
+        w = torch.zeros(len(offsets), y.shape[1], dy.shape[1])
+        w.index_add_(0, experts(offsets), y.float()[:, :, None] * g[:, None])
+        return put(w.to(dy.dtype), out, add)
+
+    def up_wgrad(dpre, x, order, offsets, k, out=None, add=False):
+        w = torch.zeros(len(offsets), dpre.shape[1], x.shape[1])
         rows = dpre.float()[:, :, None] * x[order // k].float()[:, None]
-        return out.index_add_(0, experts(offsets), rows).to(dpre.dtype).transpose(1, 2)
+        return put(w.index_add_(0, experts(offsets), rows).to(dpre.dtype).transpose(1, 2), out, add)
 
     for f in (up, dx, scatter, down_wgrad, up_wgrad):
         setattr(moe_kernels, f.__name__, f)

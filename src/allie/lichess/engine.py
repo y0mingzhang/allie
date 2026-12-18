@@ -1,31 +1,31 @@
-"""Move choice for live games: one resident model, one inference thread batching all games."""
+"""Move choice for live games: the networks and their strength constants (Engine), and each game's tokens, clocks and decisions (Game)."""
 
-import queue
-import threading
-from concurrent.futures import Future
+import json
+import logging
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import monotonic
 
 import chess
 import numpy as np
-import torch
 
-from . import behaviour, calibration
+from . import behaviour, strength
 from .behaviour import FORMATS
-from .model import Cache, step
-from .tokens import CONTEXT, HEADER, MOVE_ID, START, advance, features, fill, header
+from .tokens import CONTEXT, HEADER, MOVE_ID, MOVE_START, features, fill, header
 
-TIME, WDL = slice(2350, 2413), slice(2413, 2416)
+log = logging.getLogger(__name__)
+INTERFACE = 5  # allie_fast's that this code speaks (results: lp, wdl, time, move, top, gains; search's tree, its wdl all the tail's)
+REPO = "yimingzhang/allie-2.2"
+MARGIN = 0.1  # seconds a search ends before the think time: the tilt and the move's way out
 
 
 @dataclass
 class Play:
-    mode: str = "human"  # a key of MODES: human samples the policy; strongest: argmax (or search);
-    # calibrated: plays at the strength of humans of its rating (calibration.py)
+    mode: str = "human"  # a key of MODES
     rating: int | str = 1500  # the bot's header Elo, or "opponent" to mirror it
-    offset: int = 0  # Elo added to the bot's rating (live calibrated play measured stronger than its rating)
+    offset: int = 0  # Elo added to the bot's rating
     temperature: float = 1.0  # human mode
-    search: int = 0  # strongest mode: coverage-search simulations (0 = policy argmax)
+    search: int = 0  # strongest mode: positions to look at before each move
     think_time: bool = True  # wait a think time drawn from the model's think-time head
     resign: bool = True  # resign as often and as late as humans of the bot's rating do
     draws: bool = True  # offer and accept draws as humans do (otherwise: never)
@@ -38,112 +38,64 @@ class Play:
         return (ours or them) + self.offset, them
 
 
+def resolve(name, **hub):
+    """The directory of a model: name, or a Hugging Face repo's copy in the Hub's cache."""
+    if Path(name).is_dir():
+        return Path(name)
+    from huggingface_hub import snapshot_download
+
+    files = ["model.safetensors", "look.safetensors", "strength.json"]
+    return Path(snapshot_download(name, allow_patterns=files, **hub))
+
+
+def facts(path):
+    """What export.py wrote of a file of networks."""
+    with open(path, "rb") as f:
+        return json.loads(json.loads(f.read(int.from_bytes(f.read(8), "little")))["__metadata__"]["config"])
+
+
 class Engine:
-    """Owns the model; game threads call extend(), steps() and run(), which the inference thread
-    serves, batching concurrent extend() and steps() calls into one forward of up to max_items. On the
-    Rust backend the model's own Server does this (fastrs.py): every call goes straight to it from the
-    caller's thread, run() pauses it, and forwards / tokens / widest are its counts."""
+    """The networks (net: allie_fast.Engine, or reference.Engine) and the strength constants (None: calibrated mode can't be played), shared by
+    all games' threads."""
 
-    def __init__(self, model, max_batch=32, max_items=64):
+    def __init__(self, net, constants=None):
         behaviour.check()
-        self.model, self.max_batch, self.max_items = model, max_batch, max_items
-        self._forwards = self._tokens = self._widest = 0  # widest: most items in one forward
-        self.sim_cost = calibration.COST  # seconds a search simulation took lately (moving average)
-        if self.server is None:
-            self.requests = queue.SimpleQueue()
-            self.thread = threading.Thread(target=self._loop, daemon=True, name="inference")
-            self.thread.start()
+        self.net, self.constants = net, constants
+        for form in strength.FORMS if constants else ():
+            c = self.constants[form]
+            if not {c["most"], *(n for _, n in c["floor"])} <= set(net.sizes):
+                raise ValueError(f"strength constants, {form}: sizes that the networks were not fitted for {net.sizes}")
 
-    # read at each call: after a fork, RustFast's server is a new one
-    server = property(lambda self: getattr(self.model.fast, "server", None))
+    @classmethod
+    def load(cls, model, look="", constants="", threads=0, backend="rust", **hub):
+        """model: a directory or Hugging Face repo with model.safetensors, look.safetensors and, for calibrated mode, strength.json; look,
+        constants: files to use instead of those. backend: "rust" (the default) or "torch", the reference, about 1 s a move."""
+        home = resolve(model, **hub)
+        files = str(home / "model.safetensors"), str(look or home / "look.safetensors")
+        path = Path(constants or home / "strength.json")
+        c = strength.load(path, facts(files[1])) if constants or path.exists() else None
+        if backend == "torch":
+            import torch
 
-    def close(self):
-        if self.server is None:
-            self.requests.put(None)
-            self.thread.join()
+            from .reference import Engine as Net
 
-    def _count(self, key, own):
-        return self.server.stats()[key] if self.server is not None else own
-
-    forwards = property(lambda self: self._count("steps", self._forwards))
-    tokens = property(lambda self: self._count("tokens", self._tokens))
-    widest = property(lambda self: self._count("widest", self._widest))
-
-    def extend(self, cache, ids, feats, boards):
-        """Append tokens to a game's cache; logits at the last one."""
-        if self.server is not None:
-            return step(self.model, [(cache, ids, feats, boards)])[0]
-        return self._call((cache, ids, feats, boards))
-
-    def steps(self, items):
-        """extend() for several caches at once (a search's nodes); logits [len(items), vocab]."""
-        if self.server is not None:
-            return step(self.model, list(items))
-        return self._call(list(items))
-
-    def run(self, fn):
-        """fn() on the inference thread, alone (the Server paused: requests queue up meanwhile)."""
-        if self.server is None:
-            return self._call(fn)
-        self.server.pause(True)
-        try:
-            return fn()
-        finally:
-            self.server.pause(False)
-
-    def _call(self, request):
-        f = Future()
-        self.requests.put((request, f))
-        return f.result()
-
-    def _loop(self):
-        while (first := self.requests.get()) is not None:
-            batch, items = [first], self._size(first[0])
-            while len(batch) < self.max_batch and items < self.max_items:
-                try:
-                    batch.append(r := self.requests.get_nowait())
-                except queue.Empty:
-                    break
-                if r is None:  # close(): serve what came before it, then stop
-                    self.requests.put(None)
-                    batch.pop()
-                    break
-                items += self._size(r[0])
-            groups = [(r if isinstance(r, list) else [r], f, isinstance(r, list))
-                      for r, f in batch if not callable(r)]  # fmt: skip
-            if groups:
-                self._forward(groups)
-            for r, f in batch:
-                if callable(r):
-                    try:
-                        f.set_result(r())
-                    except Exception as e:  # noqa: BLE001
-                        f.set_exception(e)
-
-    def _forward(self, groups):
-        """One forward for every group's items; if it fails, each group alone, so one bad request
-        fails only its own caller."""
-        flat = [it for g, _, _ in groups for it in g]
-        try:
-            logits = step(self.model, flat).cpu()
-        except Exception as e:  # noqa: BLE001
-            if len(groups) > 1:
-                for g in groups:
-                    self._forward([g])
-                return
-            groups[0][1].set_exception(e)
-            return
-        self._forwards += 1
-        self._tokens += sum(len(it[1]) for it in flat)
-        self._widest = max(self._widest, len(flat))
-        lo = 0
-        for g, f, many in groups:
-            f.set_result(logits[lo : lo + len(g)] if many else logits[lo])
-            lo += len(g)
-
-    @staticmethod
-    def _size(r):
-        return len(r) if isinstance(r, list) else 0 if callable(r) else 1
+            torch.set_num_threads(threads or torch.get_num_threads())
+            net = Net(*files, device="cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            try:
+                import allie_fast
+            except ImportError as e:
+                raise ImportError(
+                    f'no Rust engine ({e}): uv sync --extra fast, or backend = "torch" (about 1 s a move)'
+                ) from e
+            if (has := getattr(allie_fast, "INTERFACE", None)) != INTERFACE:
+                raise ImportError(f"allie_fast's interface is {has}, not {INTERFACE}: uv sync --extra fast")
+            net = allie_fast.Engine(*files, threads=threads)
+        log.info("%s of %s, its lookahead %s, up to %d positions; strength %s", "PyTorch" if backend == "torch" else "Rust engine",
+                 *files, max(net.sizes), f"{path}: {c.get('note', '')}" if c else "none")  # fmt: skip
+        if behaviour.PARAMETERS.get("provenance", {}).get("model_sha256") != net.config["model_sha256"]:
+            log.warning("%s was fitted for another model", behaviour.PATH)
+        return cls(net, c)
 
 
 @dataclass
@@ -154,25 +106,20 @@ class Decision:
     probability: float  # of the chosen move
     resign: bool = False
     offer_draw: bool = False
-    sims: int = 0  # the leaves the search evaluated (calibrated mode; a stopped one's rung; 0: no search)
-    searched: float = 0.0  # seconds the search took
-    stopped: bool = False  # the search was cut off and the policy played
-    cut: bool = False  # the search ended at the think time with fewer leaves (sims) than its rung
+    asked: int = 0  # positions the search was to look at
+    searched: int = 0  # and did before its time was up (0: the policy was played)
+    seconds: float = 0.0  # it took
 
 
 class Game:
-    """One game's tokens, clocks and cache. Clocks: each move's mover's clock after it."""
+    """One game's tokens and clocks, and the engine's side of it. Clocks: each move's mover's clock after it."""
 
     def __init__(self, engine, white, black, base, increment, speed="blitz", seed=None):
         self.engine, self.base, self.inc = engine, base, increment
-        self.speed, self.elo = speed, (white, black)
+        self.form, self.elo = FORMATS.get(speed, 1), (white, black)
         self.tokens = header(base, increment, white, black)
-        self.boards = [START] * HEADER
-        self.moves, self.clocks = [], []
-        self.board = chess.Board()
-        self.cache = Cache(engine.model)
-        self.logits, self.used = None, []  # the logits at the cache's end; its (token, features)
-        self.rng = np.random.default_rng(seed)
+        self.moves, self.clocks, self.board = [], [], chess.Board()
+        self.net, self.rng = engine.net.game(self.form), np.random.default_rng(seed)
 
     def update(self, moves, wtime=None, btime=None):
         """The server's move list and clocks (seconds) after its last move."""
@@ -180,87 +127,75 @@ class Game:
         while common < min(len(moves), len(self.moves)) and moves[common] == self.moves[common]:
             common += 1
         if common < len(self.moves):  # takeback or a different game state: rewind
-            del self.moves[common:], self.clocks[common:]
-            del self.tokens[HEADER + common :], self.boards[HEADER + common :]
-            self.board = chess.Board()
-            for m in self.moves:
-                self.board.push_uci(m)
-            self.cache.truncate(HEADER + common)
-            self.logits = None
-        for j in range(common, len(moves)):
-            move = self.board.parse_uci(moves[j])
+            del self.moves[common:], self.clocks[common:], self.tokens[HEADER + common :]
+            while len(self.board.move_stack) > common:
+                self.board.pop()
+        for m in moves[common:]:
+            move = self.board.parse_uci(m)
             self.board.push(move)
-            token = MOVE_ID[move.uci()]
-            self.moves.append(moves[j])
+            self.moves.append(m)
             self.clocks.append(None)
-            self.tokens.append(token)
-            self.boards.append(advance(self.boards[-1], token))
+            self.tokens.append(MOVE_ID[move.uci()])
         # the event's clocks are the last move's mover's and the other side's after its move
         # before; a new move's clock comes only from the first event that reports it
         for j in (len(moves) - 1, len(moves) - 2):
             t = wtime if j % 2 == 0 else btime
             if j >= common and t is not None:
-                self.clocks[j] = int(t)
-
-    def sync(self):
-        """Bring the cache up to the last known token; the logits there. Clocks learnt later
-        can revise earlier positions' features (gaps are filled), so the cache is kept only
-        up to the first position whose token or features changed."""
-        if len(self.tokens) > CONTEXT:
-            raise OverflowError("game longer than the model's context")
-        now = list(zip(self.tokens, map(tuple, self.features())))
-        n, top = 0, min(self.cache.n, len(self.used))
-        while n < top and self.used[n] == now[n]:
-            n += 1
-        if n == len(now) and self.logits is not None:
-            return self.logits
-        n = min(n, len(now) - 1)  # at least the last token, for its logits
-        self.cache.truncate(n)
-        self.logits = self.engine.extend(
-            self.cache,
-            torch.tensor(self.tokens[n:]),
-            torch.tensor([f for _, f in now[n:]], dtype=torch.float32),
-            torch.tensor(np.frombuffer(b"".join(self.boards[n:]), np.uint8).reshape(-1, 68)),
-        )
-        self.used = now
-        return self.logits
+                self.clocks[j] = int(t + 0.5)  # rounded, as in Lichess's PGNs that the model was trained on
 
     def features(self):
-        """Clock features of every token."""
+        """Clock features of every token. Clocks learnt later can revise earlier ones' (gaps are filled): the engine reads again from there."""
         clocks = fill(self.clocks, self.base)
-        f = lambda p: features(p - HEADER + 1, self.base, self.inc, clocks)
+        f = lambda p: features(p - HEADER + 1, self.base, self.inc, clocks)  # noqa: E731
         return [f(p) if p >= HEADER - 1 else [-1] * 3 for p in range(len(self.tokens))]
 
-    def decide(self, play, search=None, clock=None):
+    def read(self):
+        """The model's word on the position at hand."""
+        if len(self.tokens) > CONTEXT:
+            raise OverflowError("game longer than the model's context")
+        word = self.net.read(self.tokens, self.features())
+        if np.isnan(word["lp"]).any() or np.isnan(word["wdl"]).any():
+            raise ArithmeticError("the engine says NaN")
+        return word
+
+    def wdl(self):
+        """The side to move's win / draw / loss probabilities."""
+        return tuple(map(float, self.read()["wdl"]))
+
+    def position(self):
+        """The legal moves (UCI), the policy over them (log), and the model's word."""
+        word, legal = self.read(), [m.uci() for m in self.board.legal_moves]
+        lp = word["lp"][places(legal)].astype(float)
+        return legal, lp - np.logaddexp.reduce(lp), word
+
+    def search(self, size, stop, clock):
+        """The engine's tree of `size` positions below the one last read, or what of it can be had by `stop` (None: nothing), which a fifth of
+        the clock above the reserve brings forward; and the seconds it took."""
+        start = monotonic()
+        if clock is not None:
+            stop = min(stop, start + max(clock - behaviour.PARAMETERS["guard"]["reserve"], 0) / 5)
+        found = self.net.search(size, stop) if stop > start else None
+        return found, monotonic() - start
+
+    def decide(self, play, clock=None):
         """The bot's move at the current position. clock: its time left in seconds."""
         try:
-            return MODES[play.mode](self, play, search, clock)
+            return MODES[play.mode](self, play, clock)
         except OverflowError:  # past 1,014 plies: a random legal move
             legal = [m.uci() for m in self.board.legal_moves]
             return Decision(str(self.rng.choice(legal)), 0.0, (0, 1, 0), 1 / len(legal))
 
-    def position(self):
-        """The legal moves (UCI), their probabilities, the side to move's win / draw / loss
-        probabilities and its think-time distribution (63 bins)."""
-        z = self.sync().double()
-        legal = [m.uci() for m in self.board.legal_moves]
-        p = torch.softmax(z[[MOVE_ID[m] for m in legal]], 0).numpy()
-        return legal, p, tuple(torch.softmax(z[WDL], 0).tolist()), torch.softmax(z[TIME], 0).numpy()
-
     def concede(self, play, clock, white):
         """After the bot's own move (the opponent to move): resign now, as a human would on
         seeing the new position? clock: the bot's time left."""
-        if not play.resign or len(self.moves) < 2:
+        ply, me = len(self.moves), 0 if white else 1
+        if not play.resign or ply < 2 or ply % 2 == me:
             return False
         try:
-            w, d, loss = torch.softmax(self.sync().double()[WDL], 0).tolist()
+            wdl = self.wdl()[::-1]
         except OverflowError:
             return False
-        ply, me = len(self.moves), 0 if white else 1
-        if ply % 2 == me:  # the bot is to move: not after its own move
-            return False
-        x = ((loss, d, w), ply, self.elo[me], FORMATS.get(self.speed, 1), clock, self.base)
-        return behaviour.resign(*x, self.rng, on_turn=False)
+        return behaviour.resign(wdl, ply, self.elo[me], self.form, clock, self.base, self.rng, on_turn=False)
 
     def think(self, play, clock, time):
         """Seconds to wait for this move, as humans of the bot's rating would (behaviour.think)."""
@@ -268,14 +203,14 @@ class Game:
             return 0.0
         return behaviour.think(time, self.rng, clock, self.inc, len(self.moves), play.lag)
 
-    def behave(self, play, clock, move, probability, wdl, time, think=None):
+    def behave(self, play, clock, move, probability, word, think=None):
         """A Decision for this move: think time (drawn here unless given), resignation and draw
         offer as humans of the bot's rating behave (behaviour.py)."""
-        ply = len(self.moves)
-        x = (wdl, ply, self.elo[ply % 2], FORMATS.get(self.speed, 1), clock, self.base)
+        ply, wdl = len(self.moves), tuple(map(float, word["wdl"]))
+        x = (wdl, ply, self.elo[ply % 2], self.form, clock, self.base)
         return Decision(
             move=move,
-            think=self.think(play, clock, time) if think is None else think,
+            think=self.think(play, clock, word["time"]) if think is None else think,
             wdl=wdl,
             probability=float(probability),
             resign=play.resign and behaviour.resign(*x, self.rng),
@@ -287,79 +222,69 @@ class Game:
         if not play.draws:
             return False
         try:
-            w, d, loss = torch.softmax(self.sync().double()[WDL], 0).tolist()
+            wdl = self.wdl()
         except OverflowError:
             return True
-        if (len(self.moves) % 2 == 0) != white:  # the head speaks for the side to move
-            w, loss = loss, w
-        return behaviour.accept_draw((w, d, loss), len(self.moves))
-
-    def cell(self, elo):
-        """allie.search's cell: format x mover Elo band."""
-        band = 0 if elo < 1400 else 1 if elo < 2000 else 2 if elo < 2400 else 3
-        return 4 * FORMATS.get(self.speed, 1) + band
+        return behaviour.accept_draw(wdl if (len(self.moves) % 2 == 0) == white else wdl[::-1], len(self.moves))
 
 
-def human(game, play, search, clock):
-    """A move sampled from the policy at play.temperature."""
-    legal, p, wdl, time = game.position()
+def places(legal):
+    """The moves' places among all 1,968."""
+    return np.array([MOVE_ID[m] - MOVE_START for m in legal], int)
+
+
+def corrections(found, legal):
+    """[legal]: what the lookahead adds to the policy's log-probabilities, at its eight likeliest moves."""
+    delta = np.zeros(1968)
+    delta[found["move"][1:9]] = found["delta"]
+    return delta[places(legal)]
+
+
+def human(game, play, clock):
+    """Allie 2.2: a move sampled from the policy at play.temperature."""
+    legal, lp, word = game.position()
     if play.temperature <= 0:
-        i = int(p.argmax())
+        i = int(lp.argmax())
     else:
-        t = np.log(np.maximum(p, 1e-300))
         with np.errstate(over="ignore"):
-            t = np.exp((t - t.max()) / play.temperature)
-        i = int(game.rng.choice(len(p), p=t / t.sum()))
-    return game.behave(play, clock, legal[i], p[i], wdl, time)
+            p = np.exp((lp - lp.max()) / play.temperature)
+        i = int(game.rng.choice(len(p), p=p / p.sum()))
+    return game.behave(play, clock, legal[i], np.exp(lp[i]), word)
 
 
-def strongest(game, play, search, clock):
-    """The most likely move, or the searched distribution's (play.search simulations)."""
-    legal, p, wdl, time = game.position()
-    if search is not None and play.search and (found := search(game, play.search)) is not None:
-        moves, q = found[:2]
-        p = np.zeros(len(legal))
-        p[[legal.index(m) for m in moves]] = q
-    i = int(p.argmax())
-    return game.behave(play, clock, legal[i], p[i], wdl, time)
+def strongest(game, play, clock):
+    """The likeliest move, after a look at play.search positions."""
+    legal, lp, word = game.position()
+    found, seconds = game.search(play.search, np.inf, clock) if play.search and len(legal) > 1 else (None, 0.0)
+    if found:
+        lp = lp + corrections(found, legal)
+        lp -= np.logaddexp.reduce(lp)
+    i = int(lp.argmax())
+    d = game.behave(play, clock, legal[i], np.exp(lp[i]), word)
+    return replace(d, asked=play.search, searched=found["n"] if found else 0, seconds=seconds)
 
 
-def calibrated(game, play, search, clock):
-    """Moves of the quality humans of the bot's rating make at this time control (calibration.py):
-    sampled at temperature 1 from the policy tilted by the search's values. The search ends
-    calibration.MARGIN before the think time drawn for the move (the bot keeps a human pace) with the
-    leaves it has evaluated by then; one that evaluated none plays the policy."""
+def calibrated(game, play, clock):
+    """Allie 2.2S: moves as good as those of humans of the bot's rating at this time control (strength.py). The think time is drawn first; the
+    lookahead gets as many positions as should pay here, and ends MARGIN before that time; the move is sampled from the policy with
+    its corrections and the tilt. Where no search pays or fits, the policy plays."""
     start = monotonic()
-    legal, p, wdl, time = game.position()
-    think = game.think(play, clock, time)
-    s, sims, searched, stopped, cut = p, 0, 0.0, False, False
-    # searches cost what calibration.COST assumes only on the fast CPU backend
-    if search is not None and len(legal) > 1 and game.engine.model.fast is not None:
-        now = monotonic()
-        left = None if clock is None else clock - (now - start)  # less any wait for the engine
-        stop = start + think - calibration.MARGIN if play.think_time else np.inf
-        reserve = behaviour.PARAMETERS["guard"]["reserve"]
-        e = game.engine
-        n = calibration.affordable(
-            left, reserve, stop - now, min(max(calibration.COST, e.sim_cost), 4 * calibration.COST)
-        )
-        if n:
-            t, game.last_search = monotonic(), {}
-            found = search(game, n, min(t + calibration.limit(left, reserve), stop))
-            searched, stopped = monotonic() - t, found is None
-            sims = n if stopped else game.last_search.get("evaluated", n)
-            cut = not stopped and game.last_search.get("late", False)
-            if sims >= calibration.MEASURED and not stopped:
-                e.sim_cost += 0.3 * (searched / sims - e.sim_cost)
-            if found is not None:
-                beta = calibration.beta(game.elo[len(game.moves) % 2], time, FORMATS.get(game.speed, 1))
-                s = np.zeros(len(legal))
-                s[[legal.index(m) for m in found[0]]] = calibration.tilt(*found[-2:], beta)
-    i = int(game.rng.choice(len(legal), p=s / s.sum()))
-    d = game.behave(play, clock, legal[i], s[i], wdl, time, think)
-    return replace(d, sims=sims, searched=searched, stopped=stopped, cut=cut)
+    legal, lp, word = game.position()
+    think = game.think(play, clock, word["time"])
+    c, rating = game.engine.constants[strength.FORMS[game.form]], game.elo[len(game.moves) % 2]
+    size = strength.size(c, game.engine.net.sizes, word["gains"], rating) if len(legal) > 1 else 0
+    stop = start + think - MARGIN if play.think_time else np.inf
+    found, seconds = game.search(size, stop, clock) if size else (None, 0.0)
+    if found:
+        u = strength.accuracy(found, places(legal))
+        p = strength.tilt(c, lp, corrections(found, legal), u, found["n"], rating, word["time"])
+    else:
+        p = np.exp(lp)
+    i = int(game.rng.choice(len(legal), p=p / p.sum()))
+    d = game.behave(play, clock, legal[i], p[i], word, think)
+    return replace(d, asked=size, searched=found["n"] if found else 0, seconds=seconds)
 
 
-# play.mode -> fn(game, play, search, clock) -> Decision. A mode chooses the move its own way and
+# play.mode -> fn(game, play, clock) -> Decision. A mode chooses the move its own way and
 # usually leaves timing, resignation and draws to game.behave.
 MODES = dict(human=human, strongest=strongest, calibrated=calibrated)

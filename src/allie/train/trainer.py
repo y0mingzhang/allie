@@ -11,7 +11,8 @@ import signal
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -21,8 +22,14 @@ from torch._dynamo.utils import counters
 import triton
 
 from allie.model import arch as model_arch
+from allie.model import board as board_cnn
 from allie.model import network
+from allie.model import linear, lookup
+from allie.model import mlp
 from allie.model import moe_kernels
+from allie.model import movehead
+from allie.model import residual
+from allie.model import router
 from allie.model import shard as expert_shard
 from allie.train.state import restore_rng, rng_state
 from allie.data.packed import Packed
@@ -37,11 +44,13 @@ from allie.model.network import (
     config_dict,
     create_model,
     make_context,
+    mover_moves,
     move_losses,
     ratings,
 )
 from allie.model.nanogpt import sync_params
 from allie.model.moe import STATS, MoE
+from allie.model.widen import widen
 from allie.train.provenance import source_hashes
 from allie.train.schedule import Schedule
 from allie.train.tail import TailEMA
@@ -60,18 +69,54 @@ SAME_SINCE = dict(
     moe_remat=False,
     moe_chunks=1,
     smoe_fused_dgates=False,
+    moe_dgates=False,
+    board_kernel=False,
+    fused_xsa=False,
+    fused_loss=False,
+    fused_moe=False,
+    fused_board=False,
+    fused_lookup=False,
+    fused_mlp=False,
+    fused_residual=False,
+    fused_optim=False,
+    comm_once=False,
+    moe_join=False,
+    fused_attn=False,
+    shard_host=False,
+    mix_split=0,
+    lr_mul="{}",
+    board_muon=0.0,
+    aux_start=0.0,
+    whiten=0.0,
+    skip_plies=0,
+    skip_more=0,
+    thin=0.0,
+    skip_frac=0.75,
+    grow="[]",
+    split="[]",
+    muon_eq=False,
+    init_copies=False,
+    router_muon=0.0,
+    mix_match=False,
+    fold_part=0.0,
 )
 # SAME arguments --resume-retune may change (recorded in source_changes): lr_scale, every optimizer group's lr
 # from this step on (TrainingManager.retune), and mix, a policy that drew identically up to this step
 # (data.mix.same_until)
 RETUNABLE = ("lr_scale", "mix")
 # Config fields --init-from may change: they leave the function the parent computes unchanged
-INIT_FREE = ("scheduled_steps", "input_lr_mul", "ckpt", "ckpt_frac")
+INIT_FREE = ("scheduled_steps", "input_lr_mul", "ckpt", "ckpt_frac", "max_tokens")
+INIT_COPIES = False  # --init-copies: model.widen's copies
+# arch switches --init-from may change: model.widen fills what they add
+INIT_NEW = ("moe_shard", "net_loops", "net_edges", "moves", "net_looks", "net_past", "net_keys", "net_taps", "net_time")
+INIT_NEW += ("net_save", "moves_in")
 
 
 def read_model(path):
     """A run pointer's (or a checkpoint directory's) model.pt: (state, path)."""
     path = Path(path).resolve()
+    if path.name.startswith("model-"):  # --keep-model-dir's
+        return torch.load(path, weights_only=False, map_location="cpu"), path
     if not path.is_dir():
         pointer = torch.load(path, weights_only=False, map_location="cpu")
         assert pointer["format"] == "allie-modded-medium-1"
@@ -90,8 +135,9 @@ def restore(model, state):
     model.load_state_dict(weights)
     inference = state["inference"]
     model.split_embed = inference["split_embed"]
-    for key in ("angular_freq", "cos", "sin"):
-        getattr(model.yarn, key).copy_(inference["yarn"][key])
+    for key in ("angular_freq", "cos", "sin"):  # tables as long as the micro-batch: those of a smaller one are a prefix
+        v, w = inference["yarn"][key], getattr(model.yarn, key)
+        w[: len(v)].copy_(v[: len(w)])
     model.yarn.attn_scale = inference["yarn"]["attn_scale"]
 
 
@@ -101,8 +147,16 @@ def init_from(model, cfg, path):
     state, path = read_model(path)
     old, new = asdict(Config(**state["config"])), asdict(cfg)
     old["arch"], new["arch"] = model_arch.resolve(old["arch"]), model_arch.resolve(new["arch"])
+    for key in INIT_NEW:
+        old["arch"].pop(key, None), new["arch"].pop(key, None)
     for key in old:
-        assert key in INIT_FREE or old[key] == new[key], f"init changes {key}"
+        assert key in (*INIT_FREE, "width") or old[key] == new[key], f"init changes {key}"
+    state["model"]["scalars"] = torch.cat((state["model"]["scalars"], torch.ones(8)))[: model.scalars.numel()]
+    fresh, w, r = model.state_dict(), dist.get_world_size(), dist.get_rank()
+    for n, p in model.named_parameters():  # moe_shard's experts whole, this rank's in place: loading slices them again
+        if getattr(p, "local", False):
+            fresh[n] = torch.cat([p.detach() if i == r else torch.zeros_like(p) for i in range(w)])
+    state["model"] = widen(fresh, state["model"], new["width"], old["width"], INIT_COPIES)
     restore(model, state)
     for p in model.parameters():
         if getattr(p, "master", False):
@@ -146,6 +200,12 @@ def evaluate(model, manager, rows, batch):
     } | {key: int(vals[2 * i + 1]) for i, key in enumerate(("move_count", "expert2400_count", "expert2600_count"))}
 
 
+def losses(logits, x, y, context, weights, mask, time, wdl):
+    """move_losses, and aux_losses (None without their targets)."""
+    moves = move_losses(logits, x, y, context, weights, mask)
+    return *moves, None if time is None else aux_losses(logits, time, wdl, mask.flatten())
+
+
 def to_gpu(x):
     """Pinned asynchronous host-to-device copy, so no micro-batch input syncs the host."""
     return torch.from_numpy(x).pin_memory().to("cuda", non_blocking=True)
@@ -159,23 +219,54 @@ def moe_stats(manager):
     return {f"moe_{k}": [round(x[i], 4) for x in stats] for i, k in enumerate(STATS)}
 
 
-def useful_flops(rows, cfg, short_window, long_window):
+def useful_flops(rows, cfg, short_window, long_window, size=0, skip=(0, 0, 0.0, 0.0)):
     x = rows[:, :-1]
     pos = np.arange(x.shape[1])[None, :]
     starts = np.maximum.accumulate(np.where(x == 2348, pos, 0), axis=1)
     lengths = pos - starts + 1
+    if size:  # header_fold
+        at = np.flatnonzero(network.kept(x, skip))
+        n = np.arange(len(at))
+        lengths = n - np.maximum.accumulate(np.where(np.diff(at, prepend=-2) != 1, n, 0)) + 1
     short_pairs = int(np.minimum(lengths, short_window + 1).sum())
     long_pairs = int(np.minimum(lengths, long_window + 1).sum())
-    d, heads, layers = cfg.width, cfg.width // cfg.head_dim, cfg.layers
+    d, heads, layers = cfg.width, model_arch.attn_heads(cfg.arch, cfg.width, cfg.head_dim), cfg.layers
+    attn = model_arch.attn_blocks(cfg.arch, layers)
     # Forward projection + head + attention gates (one per layer) and value-embedding gates,
     # 3 skip gates and the smear gate, over the actual long/short window layer pattern.
     # Embedding lookups are not matmuls.
-    long = len({round(i * (layers - 1) / 15) for i in (0, 4, 11, 15)})
-    gates = layers + 2 * min(5, layers // 2)
+    long = len({round(i * (layers - 1) / 15) for i in (0, 4, 11, 15)} & set(attn))
+    gates = len(attn) + 2 * min(5, len(attn) // 2)
     per_token = 24 * layers * d * d + 2 * d * 2432 + 2 * (gates * heads * 16 + 64)
-    per_token += extra_flops(cfg.arch, d, layers)  # board, SwiGLU and MoE
-    pairs = (layers - long) * short_pairs + long * long_pairs
-    return 3 * (x.size * per_token + 4 * d * pairs)
+    per_token += extra_flops(cfg.arch, d, layers, cfg.head_dim)  # board, SwiGLU and MoE
+    pairs = (len(attn) - long) * short_pairs + long * long_pairs
+    return 3 * ((size or x.size) * per_token + 4 * heads * cfg.head_dim * pairs)
+
+
+@dataclass
+class Prepare:
+    """Rows as main's push reads them, in host arrays: in the sampler's processes, or here."""
+
+    cfg: Config
+    windows: tuple
+    skip: tuple
+    sizes: dict  # header_fold's trunk positions by rows
+    cuts: list  # parts of each of the rank's micro-batches
+    flags: tuple
+
+    def part(self, rows, last):
+        """Token and target arrays, host_context's, FLOPs."""
+        size = self.sizes.get(len(rows))
+        host = dict(rows=rows, mask=last["mask"][:, 1:]) | {
+            k: last[k][:, :-1] for k in ("feat", "time", "wdl") if k in last
+        }
+        ready = network.host_context(rows[:, :-1], size, self.skip)
+        return host, ready, useful_flops(rows, self.cfg, *self.windows, size or 0, self.skip)
+
+    def __call__(self, k, rows, last):
+        network.HEADER_FOLD, lookup.FUSED = self.flags
+        n = self.cuts[min(k, len(self.cuts) - 1)]
+        return [self.part(rows[i::n], {c: v[i::n] for c, v in last.items()}) for i in range(n)]
 
 
 def continuation(shared, local, args, config, output, pointer):
@@ -357,6 +448,31 @@ def main():
     p.add_argument("--mix-months", default="", help="comma-separated month dirs (else all built)")
     p.add_argument("--mix-exclusions", default="", help="a data pin whose exclusions to honour")
     p.add_argument(
+        "--mix-split",
+        type=int,
+        default=0,
+        help="this many sampler processes per rank, each building its own share of the rank's rows from every (world * "
+        "this)-th chunk of one sequence of draws (0: one per rank, which builds every rank's rows, so all GPUs together "
+        "train no faster than one process samples)",
+    )
+    p.add_argument(
+        "--mix-match",
+        action="store_true",
+        help="games like the scored ones: none between Lichess bots, none without its clocks",
+    )
+    p.add_argument(
+        "--fold-part",
+        type=float,
+        default=0.0,
+        help="header_fold: the trunk's positions as a part of the tokens, batches cut or filled to it (0: room for the "
+        "first one and 1%% more)",
+    )
+    p.add_argument(
+        "--fetch-ahead",
+        action="store_true",
+        help="the sampler's processes prepare the micro-batches and a thread loads the next one early (the same batches)",
+    )
+    p.add_argument(
         "--attn-kernel",
         action="store_true",
         help="causal window/game attention as a Triton FlashAttention-2 kernel (model.attention), not FlexAttention",
@@ -393,6 +509,72 @@ def main():
         "experts, one-byte sorts (bitwise)",
     )
     p.add_argument(
+        "--smoe-small",
+        action="store_true",
+        help="routed experts: tiles tuned at widths 384 to 640, the chunks' sort kept for the backward (bitwise)",
+    )
+    p.add_argument(
+        "--moe-dgates",
+        action="store_true",
+        help="the routed gates' grad from the experts' input-grad kernel, no rerun down output, and each chunk's input "
+        "grad summed as soon as computed (not bitwise)",
+    )
+    p.add_argument(
+        "--moe-batch-stats",
+        action="store_true",
+        help="every MoE layer's routing sums in two all-reduces a step, not three a layer (same sums, rounding aside)",
+    )
+    p.add_argument(
+        "--board-kernel",
+        action="store_true",
+        help="the board convolutions' weight grads in one Triton kernel, not 9 GEMMs each, and their input grads without "
+        "layout changes (not bitwise)",
+    )
+    p.add_argument("--fused-xsa", action="store_true", help="with --attn-kernel: xsa inside the attention kernels")
+    p.add_argument(
+        "--fused-board",
+        action="store_true",
+        help="arch board_graph 1: the board CNN's convolutions and GELUs in one kernel each way (not bitwise)",
+    )
+    p.add_argument(
+        "--fused-lookup",
+        action="store_true",
+        help="the embeddings' gradients without atomics, header_fold's features as lookups, the value embeddings looked up "
+        "in the attention kernels (model.lookup; not bitwise)",
+    )
+    p.add_argument(
+        "--fused-residual",
+        action="store_true",
+        help="the residual stream's sums and norms, with the attention's output projection, in one kernel each way "
+        "(model.residual; not bitwise)",
+    )
+    p.add_argument(
+        "--fused-mlp", action="store_true", help="dense MLPs' activations in their products' kernels (model.mlp)"
+    )
+    p.add_argument(
+        "--fused-moe",
+        action="store_true",
+        help="with --moe-dgates: the MoE layers in few passes over memory (model.router; not bitwise, their margins not "
+        "logged)",
+    )
+    p.add_argument(
+        "--fused-attn",
+        action="store_true",
+        help="--attn-kernel: the projections by model.linear, the backward's sums over head dimensions in one kernel",
+    )
+    p.add_argument(
+        "--moe-join",
+        action="store_true",
+        help="--fused-moe: the routed experts' sum, forward and backward, in the kernel of the shared one's last product",
+    )
+    p.add_argument(
+        "--fused-loss",
+        action="store_true",
+        help="the losses, softcap and move head's products and their gradients in one kernel (model.losses), in FP32, of "
+        "the 2,048 logits they read (not bitwise)",
+    )
+    p.add_argument("--compile-loss", action="store_true", help="the losses as one compiled graph (not bitwise)")
+    p.add_argument(
         "--shard-prefetch",
         type=int,
         default=1,
@@ -405,11 +587,23 @@ def main():
         help="moe_shard: the next forward's first gathers start right after the optimizer step and the backward's "
         "first one before the backward (bitwise)",
     )
+    p.add_argument("--shard-host", action="store_true", help="moe_shard's traffic by model.hostlink")
     p.add_argument(
         "--shard-hold",
         action="store_true",
         help="moe_shard: blocks past --ckpt-frac keep their forward's gathered experts for their backward instead of "
         "gathering again (bitwise; 0.8 gb per block at width 2048)",
+    )
+    p.add_argument(
+        "--comm-once",
+        action="store_true",
+        help="matrices' grads reduced, and moe_shard's experts gathered, once a step, not once a micro-batch (a step's "
+        "micro-batches add up in BF16: not bitwise)",
+    )
+    p.add_argument(
+        "--fused-optim",
+        action="store_true",
+        help="each optimizer's updates in one compiled graph, not several a parameter group (not bitwise)",
     )
     p.add_argument(
         "--optimizers-reversed",
@@ -426,8 +620,46 @@ def main():
         help="continuous clock features: 1 = own time left, 3 = + opponent's, previous think",
     )
     p.add_argument("--input-lr-mul", type=float, default=75.0, help="clock feature table lr mul")
+    p.add_argument(
+        "--skip-plies",
+        type=int,
+        default=0,
+        help="header_fold: leave the first n plies of --skip-frac of the games out of the trunk (training only)",
+    )
+    p.add_argument("--thin", type=float, default=0.0, help="those games also lose this fraction of their positions")
+    p.add_argument("--skip-more", type=int, default=0, help="and up to this many more, uniformly")
+    p.add_argument("--skip-frac", type=float, default=0.75)
     p.add_argument("--aux-time", type=float, default=0.0, help="think-time CE weight")
     p.add_argument("--aux-wdl", type=float, default=0.0, help="game-outcome CE weight")
+    p.add_argument("--aux-start", type=float, default=0.0, help="both side losses from this fraction of the run on")
+    p.add_argument("--lr-mul", default="{}", help="JSON {parameter label: factor on its learning rate}")
+    p.add_argument(
+        "--board-muon",
+        type=float,
+        default=0.0,
+        help="the board CNN's kernels and output matrices by NorMuon at this learning rate multiplier, the outputs' "
+        "times sqrt(width / 384) (0: Adam)",
+    )
+    p.add_argument(
+        "--grow",
+        default="[]",
+        help="JSON [[n, f], ...]: n evenly spaced blocks until fraction f of the steps, every block after the last",
+    )
+    p.add_argument(
+        "--split",
+        default="[]",
+        help="JSON [[n, f], ...]: n optimizer steps per step, each on 1 / n of its micro-batches at 1 / sqrt(n) of the "
+        "learning rate, until fraction f of the steps, one after the last",
+    )
+    p.add_argument(
+        "--router-muon",
+        type=float,
+        default=0.0,
+        help="MoE routers by NorMuon at this learning rate multiplier (0: Adam)",
+    )
+    p.add_argument("--muon-eq", action="store_true", help="MuonEq-R: gradient rows to norm 1 before the polar factor")
+    p.add_argument("--init-copies", action="store_true", help="model.widen's copies")
+    p.add_argument("--whiten", type=float, default=0.0, help="Newton-Muon's damping (TrainingManager.watch; 0: off)")
     p.add_argument("--deterministic", action="store_true")
     p.add_argument("--wsd-schedule", required=True, help="Frozen JSON absolute schedule")
     p.add_argument("--wsd-end-step", type=int, required=True)
@@ -472,6 +704,8 @@ def main():
         assert not fork_steps
     start = time.monotonic()
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    if a.shard_host:  # no two streams in one hardware queue, where one's wait would hold the other up
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     snap = os.environ.get("MEMSNAP")
     if snap:
@@ -488,9 +722,16 @@ def main():
     torch.utils.deterministic.fill_uninitialized_memory = False
     network.ATTENTION = "triton" if a.attn_kernel else "flex"
     moe_kernels.SAVE_EXPANDED, moe_kernels.CHUNKS = not a.moe_remat, a.moe_chunks
-    moe_kernels.TUNED = a.smoe_tuned
-    expert_shard.DEPTH, expert_shard.HOLD = a.shard_prefetch, a.shard_hold
-    assert a.shard_prefetch >= 1
+    moe_kernels.TUNED, moe_kernels.DGATES, board_cnn.KERNEL = a.smoe_tuned, a.moe_dgates, a.board_kernel
+    expert_shard.DEPTH, expert_shard.HOLD, expert_shard.ONCE = a.shard_prefetch, a.shard_hold, a.comm_once
+    moe_kernels.SMALL, board_cnn.FUSED = a.smoe_small, a.fused_board
+    lookup.FUSED, mlp.FUSED, residual.FUSED = a.fused_lookup, a.fused_mlp, a.fused_residual
+    network.core.FUSED_XSA, router.FUSED, network.core.FUSED_OPTIM = a.fused_xsa, a.fused_moe, a.fused_optim
+    router.JOIN, moe_kernels.SUM, linear.KERNEL = a.moe_join, not a.moe_join, a.fused_attn
+    network.attn_kernels.FUSED = a.fused_attn
+    assert a.ckpt == "none" or not (a.fused_moe or a.fused_residual)
+    assert a.fused_moe or not a.moe_join
+    assert a.shard_prefetch >= 1 and (a.attn_kernel or not a.fetch_ahead)
     torch.backends.cuda.matmul.allow_tf32 = True
     assert a.initial_batch_rows * 1024 % (a.micro_batch * world * a.row_tokens) == 0
     assert a.micro_batch * a.row_tokens % 1024 == 0
@@ -514,32 +755,62 @@ def main():
         ckpt_frac=a.ckpt_frac,
         arch=json.loads(a.arch),
     )
+    assert not model_arch.resolve(cfg.arch)["mirrored"] or a.fused_moe and not a.whiten
     aux = bool(a.aux_time or a.aux_wdl)
     torch.manual_seed(a.seed)
     model = create_model(cfg)
     load_path = a.resume or a.wsd_fork_from or a.wsd_continue_from
     if a.init_from and not load_path:
+        global INIT_COPIES
+        INIT_COPIES = a.init_copies
         init = init_from(model, cfg, a.init_from)
         if rank == 0:
             (out / "ft-init.json").write_text(json.dumps(init, indent=1) + "\n")
+    if a.board_muon:
+        for n, w in model.board.named_parameters():
+            if w.ndim in (2, 4) and not n.endswith("meta"):  # meta: an embedding
+                w.label = f"muon_board_{n}"
+                w.lr_mul *= a.board_muon / model_arch.DEFAULTS["board_lr"]
+                if n.endswith("output") or n.startswith("extra"):  # an orthogonal step's entries fall as width^-0.5
+                    w.lr_mul *= (cfg.width / 384) ** 0.5
+    for w in model.parameters():
+        if a.router_muon and w.label == "router":
+            w.label, w.lr_mul = "muon_router", a.router_muon
+    factors = json.loads(a.lr_mul)
+    assert set(factors) <= {w.label for w in model.parameters()}, "--lr-mul names no such parameter"
+    for w in model.parameters():
+        if w.label in factors:
+            w.lr_mul = getattr(w, "lr_mul", 1.0) * factors[w.label]
     manager = TrainingManager(model, cfg, schedule, a.wsd_decay_start, a.wsd_end_step)
-    manager.reverse = a.optimizers_reversed
+    manager.reverse, manager.batch_stats = a.optimizers_reversed, a.moe_batch_stats
+    for opt in manager.optimizers:
+        opt.equal = a.muon_eq
+    if a.whiten:
+        manager.watch(a.whiten)
+    if a.fused_loss:
+        assert aux and schedule.mtp_steps == 0
+        movehead.FUSED = True
+        model.homes = movehead.homes().cuda()
     net = torch.compile(model, dynamic=False, fullgraph=a.ckpt != "eager")
+    objective = torch.compile(losses, dynamic=False, fullgraph=True) if a.compile_loss else losses
     from allie.data.mix import (
         ROW,
         Prefetch,
         Sampler,
         same_until,
+        tree,
     )  # its data dependencies only where it samples
 
     kw = dict(pool_frac=a.mix_pool_frac, aux=aux, feats=bool(a.clock_feats))
-    kw["row"] = a.row_tokens + 1
+    kw |= dict(row=a.row_tokens + 1, dates=model.dates, match=a.mix_match)
     if a.mix_stores:
         kw["stores"] = a.mix_stores.split(",")
     if a.mix_history:
         kw["history"] = a.mix_history
     if a.mix_months:
         kw["months"] = a.mix_months.split(",")
+    if a.mix_split:
+        kw["split"] = True
     if a.mix_exclusions:
         kw["exclusions"] = json.loads(Path(a.mix_exclusions).read_text())["exclusions"]
     train = Prefetch(
@@ -548,7 +819,9 @@ def main():
             a.seed,
             total_rows=a.steps * a.initial_batch_rows * 1024 // a.row_tokens,
             **kw,
-        )
+        ),
+        workers=max(1, a.mix_split),
+        prepared=a.fetch_ahead and a.grow == "[]",  # which count FLOPs by the first step's blocks
     )
     val = Packed(a.data, "val")
     val_idx = np.random.default_rng(20260910).choice(
@@ -723,7 +996,7 @@ def main():
         rank_state = dict(
             manager=manager.rank_state_dict(saver.snapshot),
             rng=rng_state(),
-            data=train.state_dict(),
+            data=sampler_state(),
             useful_training_flops=flops_local,
             **({"tail_ema": saver.snapshot(tail.state_dict())} if tail else {}),
         )
@@ -753,7 +1026,7 @@ def main():
                     step=step,
                     best_move_ce=best,
                     metrics=metrics,
-                    tokens=train.seen * a.row_tokens,
+                    tokens=mark[2] * a.row_tokens,
                     useful_training_flops=total_flops.item(),
                     inference=saver.snapshot(inference),
                     continuation_provenance=continuation_provenance,
@@ -800,12 +1073,112 @@ def main():
         saver.start(commit if rank == 0 else None)
 
     total_steps = a.wsd_end_step
-    window_start, window_tokens, wait0 = time.monotonic(), 0, train.waited
+    step, skip = first, (a.skip_plies, a.skip_more, a.skip_frac, a.thin)
+    assert network.HEADER_FOLD or not any(skip[:2]) and not a.thin
+    now = lambda table, i, end: next((n for n, f in table if i < f * total_steps), end)  # noqa: E731
+    grow, splits, grown = json.loads(a.grow), json.loads(a.split), None
+    tick = sum(now(splits, i, 1) for i in range(first))  # optimizer steps
+    accum = manager.batch_size // (world * a.micro_batch * a.row_tokens)
+    assert accum * world * a.micro_batch * a.row_tokens == manager.batch_size > 0
+    # step i cuts its micro-batches in so many parts: more than one if they are fewer than its optimizer steps
+    cuts = lambda i: max(1, now(splits, i, 1) // accum)  # noqa: E731
+    ahead, fetched, mark = None, None, (None, None, train.seen)
+    stream = torch.cuda.Stream()  # loads batches
+    if a.shard_host and sharded:
+        expert_shard.link()
+    if a.fetch_ahead:
+        ahead = ThreadPoolExecutor(1, initializer=torch.cuda.set_device, initargs=(int(os.environ["LOCAL_RANK"]),))
+
+    prepare = Prepare(
+        cfg,
+        (manager.ws_short * 128, manager.ws_long * 128),
+        skip,
+        {},
+        [cuts(i) for i in range(first, total_steps) for _ in range(accum)],
+        (network.HEADER_FOLD, lookup.FUSED),
+    )
+    fold_sizes = prepare.sizes
+
+    def fetch(k, others=()):
+        """The rank's k-th micro-batch's parts, loaded, with their FLOPs; the sampler's marks after it; for each of others, its
+        first of so many; the event after which they are there, if loaded on that stream."""
+        rows, last = train.batch(a.micro_batch, rank, world), train.last
+        mark = list(train.seq), train.turn, train.seen
+        pin = lambda v: torch.from_numpy(np.ascontiguousarray(v)).pin_memory()  # noqa: E731
+        if isinstance(rows, list):
+            parts = tree(pin, rows)
+            train.free()
+            with torch.cuda.stream(stream):
+                parts = [(load(*p[:2]), p[2]) for p in parts]
+            return parts, mark, [], stream.record_event()
+        if k == 0 and network.HEADER_FOLD:  # collectives, in the first fetch, which no thread makes
+            for c in sorted(set(prepare.cuts)):
+                fold_sizes[a.micro_batch // c] = network.fold_size(rows[::c, :-1], skip, a.fold_part)
+        parts = prepare(k, rows, last)
+        if k == 0 and train.prepared:
+            sizes = []
+            tree(lambda v: sizes.append(v.nbytes + 64), parts)
+            train.prepare(prepare, int(sum(sizes) * 1.1) // 4096 * 4096)
+        spare = [prepare.part(rows[::c], {k: v[::c] for k, v in last.items()}) for c in others]
+        parts, spare = ([(load(*p[:2]), p[2]) for p in tree(pin, v)] for v in (parts, spare))
+        return parts, mark, spare, None
+
+    def sampler_state():
+        """train's state after the last micro-batch trained on, whatever has been fetched ahead."""
+        if fetched is None:
+            return train.state_dict()
+        fetched.result()
+        now = train.seq, train.turn, train._seen
+        train.seq, train.turn, train._seen = mark
+        state = train.state_dict()
+        train.seq, train.turn, train._seen = now
+        return state
+
+    window_start, window_tokens, wait0, busy0 = time.monotonic(), 0, train.waited, train.busy
     primary_sum = torch.zeros((), device="cuda")
     count_sum = torch.zeros((), device="cuda")
     aux_sum = torch.zeros(4, device="cuda")  # time NLL, count, wdl NLL, count
     stop_reason = "steps"
-    step = first
+
+    def load(host, ready):
+        """A part on the GPU: its tokens, context, features, target moves and their mask, side targets."""
+        data = {k: v.to("cuda", non_blocking=True) for k, v in host.items()}
+        data |= {k: v.long() for k, v in data.items() if k != "mask"}
+        x, y = data["rows"][:, :-1], data["rows"][:, 1:]
+        size = fold_sizes.get(len(x))
+        context = make_context(x, manager.ws_short * 128, manager.ws_long * 128, span=ROW, size=size, ready=ready)
+        at = lambda v: v.flatten() if context.fold is None else v.flatten()[context.fold]  # noqa: E731
+        y, mask = at(y), at(data["mask"])
+        if context.fold is not None:
+            mask = mask & context.real
+        feat = data["feat"].flatten(0, 1) if "feat" in data else None
+        targets = [at(data[k]) if aux else None for k in ("time", "wdl")]
+        return x, context, feat, mover_moves(model, y, context), mask, targets
+
+    def push(x, context, feat, y, mask, targets, index):
+        """A part's forward and backward: its summed move NLL, their count, aux_losses."""
+        sync_params(-1)
+        side = index >= a.aux_start * total_steps
+        if a.fused_loss:
+            w = to_gpu(np.array([1, a.aux_time * side, a.aux_wdl * side], np.float32) * (world / 8))
+            y = torch.where((y >= network.MOVE_START) & (y < network.MOVE_END), y - network.MOVE_START, -1)
+            ys = [torch.where(mask, v, -1).int() for v in (y, *targets)]
+            sums = net(x.flatten(), context, manager.get_forward_args(), feat_seq=feat, targets=(*ys, w))
+            loss, primary, count = sums.sum() * (8 / world), sums[0], (ys[0] >= 0).sum()
+            parts = [p for i in (1, 2) for p in (sums[i], (ys[i] >= 0).sum())]
+        else:
+            logits = net(x.flatten(), context, manager.get_forward_args(), feat_seq=feat)
+            loss, primary, count, parts = objective(logits, x, y, context, manager.mtp_weights, mask, *targets)
+            if aux and side:
+                loss = loss + a.aux_time * parts[0] + a.aux_wdl * parts[2]
+        # Upstream uses fixed grad_accum_steps=8/world_size while growing
+        # the physical microbatch. We grow the number of microbatches to
+        # bound activation memory, but must retain its gradient scaling.
+        if a.shard_early and sharded:
+            expert_shard.backward_start(manager.running)
+        (loss * (world / 8)).backward()
+        return primary.detach(), count, parts
+
     # MEMSNAP: dump the allocator history before the third step and exit (memsnap dumps earlier OOMs)
     graphs = counters["stats"]["unique_graphs"]
     for index in range(first, total_steps):
@@ -828,50 +1201,49 @@ def main():
             )
             prof.__enter__()
         manager.advance_schedule(index)
-        accum = manager.batch_size // (world * a.micro_batch * a.row_tokens)
-        assert accum * world * a.micro_batch * a.row_tokens == manager.batch_size > 0
+        depth, split = now(grow, index, None), now(splits, index, 1)
+        if index == first or depth != grown:
+            manager.grow(depth)
+            grown, prepare.cfg = depth, network.grown(cfg, model.live)
+        cut = cuts(index)
+        assert accum * cut % split == 0 and a.micro_batch % cut == 0
         for micro in range(accum):
-            rows = train.batch(a.micro_batch, rank, world)
-            flops_local += useful_flops(rows, cfg, manager.ws_short * 128, manager.ws_long * 128)
-            data = to_gpu(rows)
-            x, y = data[:, :-1], data[:, 1:]
-            context = make_context(
-                x,
-                manager.ws_short * 128,
-                manager.ws_long * 128,
-                host=rows[:, :-1],
-                span=ROW,
-            )
-            if micro == accum - 1:
-                manager.activate_hooks(index)
-            feat = train.last.get("feat")
-            if feat is not None:
-                feat = to_gpu(feat[:, :-1].astype(np.int64)).flatten(0, 1)
-            logits = net(
-                x.flatten(),
-                context,
-                manager.get_forward_args(),
-                feat_seq=feat,
-            )
-            mask = to_gpu(train.last["mask"][:, 1:])
-            loss, primary, count = move_losses(logits, x, y, context, manager.mtp_weights, mask)
-            if aux:
-                t, w = (to_gpu(train.last[k][:, :-1].astype(np.int64)).flatten() for k in ("time", "wdl"))
-                parts = aux_losses(logits, t, w, mask.flatten())
-                loss = loss + a.aux_time * parts[0] + a.aux_wdl * parts[2]
-                aux_sum += torch.stack([p.detach().float() for p in parts])
-            # Upstream uses fixed grad_accum_steps=8/world_size while growing
-            # the physical microbatch. We grow the number of microbatches to
-            # bound activation memory, but must retain its gradient scaling.
-            if a.shard_early and sharded:
-                expert_shard.backward_start(manager.moe)
-            (loss * (world / 8)).backward()
-            primary_sum += primary.detach()
-            count_sum += count
-            window_tokens += rows.shape[0] * world * a.row_tokens
-        manager.step_optimizers(index)
-        if a.shard_early and sharded:
-            expert_shard.start(manager.moe)
+            # every later phase's graphs compile on the first batch, as after the embedding split, the grads thrown away
+            phases = range(total_steps if index == micro == 0 else 0)
+            later = sorted({(now(grow, i, None), cuts(i)) for i in phases} - {(grown, cut)}, key=str)
+            k = (index - first) * accum + micro
+            parts, mark, spare, event = fetch(k, [n for _, n in later]) if fetched is None else fetched.result()
+            if ahead:
+                fetched = ahead.submit(fetch, k + 1)
+            if event is not None:
+                torch.cuda.current_stream().wait_event(event)
+                for t in network.tensors(parts):
+                    t.record_stream(torch.cuda.current_stream())
+            for (d, _), (part, _) in zip(later, spare):
+                manager.grow(d)
+                model.split_embed = True
+                push(*part, index)
+                manager.discard()
+                manager.grow(grown)
+                model.split_embed = False
+            for i, (part, flops) in enumerate(parts):
+                done = micro * cut + i + 1
+                due = done % (accum * cut // split) == 0
+                expert_shard.LAST = due
+                if due:
+                    manager.activate_hooks(tick)
+                primary, count, aux_parts = push(*part, index)
+                primary_sum += primary
+                count_sum += count
+                if aux:
+                    aux_sum += torch.stack([p.detach().float() for p in aux_parts])
+                flops_local += flops
+                if due:
+                    manager.step_optimizers(index, tick, split, done == accum * cut)
+                    tick += 1
+                    if a.shard_early and sharded:
+                        expert_shard.start(manager.running)
+            window_tokens += a.micro_batch * world * a.row_tokens
         step = index + 1
         if tail and tail.due(step):
             sync_params()
@@ -882,7 +1254,7 @@ def main():
             prof.__exit__(None, None, None)
             if rank == 0:
                 print(
-                    prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=40),
+                    prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=120),
                     flush=True,
                 )
                 if os.environ.get("ALLIE_TRACE"):
@@ -920,9 +1292,11 @@ def main():
                 dict(
                     step=step,
                     train_ce=(stats[0] / stats[1]).item(),
-                    tokens=train.seen * a.row_tokens,
+                    tokens=mark[2] * a.row_tokens,
                     tokens_per_second=window_tokens / dt,
                     sampler_wait=(train.waited - wait0) / dt,
+                    # what this rank's sampler, always busy, would feed all ranks
+                    sampler_tokens_per_second=window_tokens / max(train.busy - busy0, 1e-9),
                     seconds=elapsed_prior + time.monotonic() - start,
                     useful_training_flops=stats[2].item(),
                     global_batch_tokens=manager.batch_size,
@@ -942,7 +1316,7 @@ def main():
                     ),
                 ),
             )
-            window_start, window_tokens, wait0 = time.monotonic(), 0, train.waited
+            window_start, window_tokens, wait0, busy0 = time.monotonic(), 0, train.waited, train.busy
             primary_sum.zero_()
             count_sum.zero_()
             aux_sum.zero_()
@@ -978,7 +1352,7 @@ def main():
                     dict(
                         step=step,
                         seconds=elapsed_prior + time.monotonic() - start,
-                        tokens=train.seen * a.row_tokens,
+                        tokens=mark[2] * a.row_tokens,
                         useful_training_flops=total_flops.item(),
                         **metrics,
                     ),
@@ -994,7 +1368,7 @@ def main():
         ):
             save(step, metrics, a.final_model_only and step == total_steps)
             # the save's time stays out of tok/s; the loss sums keep their 25-step window
-            window_start, window_tokens, wait0 = time.monotonic(), 0, train.waited
+            window_start, window_tokens, wait0, busy0 = time.monotonic(), 0, train.waited, train.busy
         if stop_code:
             stop_reason = (
                 "signal"
@@ -1017,7 +1391,7 @@ def main():
                     stop_reason=stop_reason,
                     best_move_ce=best,
                     seconds=elapsed_prior + time.monotonic() - start,
-                    tokens_processed=train.seen * a.row_tokens,
+                    tokens_processed=mark[2] * a.row_tokens,
                 ),
                 indent=2,
             )

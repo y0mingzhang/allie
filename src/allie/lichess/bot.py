@@ -3,15 +3,15 @@
 import http.client
 import json
 import logging
+import math
 import queue
-import random
 import threading
 import time
 import urllib.error
 from dataclasses import replace
 
-from .chat import END, Chatter
-from .engine import Decision, Game
+from .chat import END, Chatter, openings
+from .engine import Game
 
 log = logging.getLogger(__name__)
 NETWORK = (OSError, urllib.error.URLError, json.JSONDecodeError, http.client.HTTPException)
@@ -43,6 +43,7 @@ def screen(c, rules, busy):
 
 
 ERRORS = 5  # unexpected errors in one game, with no move of the bot's between, before it resigns
+SILENT = 5  # positions in a row, of any games, that the engine had no word on, before the bot takes no more games
 LATE = 3.0  # seconds within which Lichess's state shows the bot's move, draw acceptance or resignation
 
 
@@ -108,13 +109,15 @@ class Feed:
 
 
 class Bot:
-    def __init__(self, config, client, engine, search=None):
-        self.config, self.client, self.engine, self.search = config, client, engine, search
+    def __init__(self, config, client, engine):
+        self.config, self.client, self.engine = config, client, engine
         self.games, self.finished, self.lock = {}, {}, threading.Lock()
         self.pending = {}  # accepted challenge id -> (challenger, time accepted)
         self.threads = []
-        self.me = None
+        self.me, self.silent = None, 0
         self.stopped, self.draining = threading.Event(), False
+        if config.chat.enabled:
+            openings()  # a second of Python that the games' threads would take from the engine's
 
     def run(self):
         """Serve the event stream until stop(), reconnecting with backoff."""
@@ -155,6 +158,13 @@ class Bot:
         """Decline new challenges; run() returns once the current games end."""
         log.info("draining: no new games")
         self.draining = True
+
+    def word(self, given):
+        """Whether the engine had a word on a position. One that has none any more needs a new process: the bot ends with its games."""
+        self.silent = 0 if given else self.silent + 1
+        if self.silent >= SILENT and not self.draining:
+            log.error("no word from the engine on %d positions in a row", self.silent)
+            self.drain()
 
     def opponents(self):
         """Under the lock: the opponents of current games (not yet reported finished) and of accepted
@@ -233,7 +243,7 @@ class Bot:
                     log.warning("game %s stream: %s; retry in %d s", gid, e, backoff)
                     self.stopped.wait(backoff)
                     backoff = min(2 * backoff, 5 if match.to_move() else 30)  # its clock may be running
-                except Exception:
+                except BaseException:  # a Rust panic too (pyo3's PanicException)
                     if feed:
                         feed.abandon()
                     if match.sends != since:  # the game went on since the last error
@@ -323,7 +333,11 @@ class Match:
             self.over = True
             return
         moves = s["moves"].split()
-        if self.state is None or self.state["moves"] != s["moves"]:
+        if (
+            self.state is None and len(moves) >= 2
+        ):  # the bot was restarted: its clock may have run for long, so no think time here
+            self.since = -math.inf
+        elif self.state is None or self.state["moves"] != s["moves"]:
             self.since = time.monotonic()
         if self.due and self.due[2] != s["moves"]:
             self.due = None
@@ -378,22 +392,18 @@ class Match:
         game, play, n = self.game, self.bot.config.play, len(self.game.moves)
         start = time.monotonic()
         try:
-            d = game.decide(play, self.bot.search, clock)
-        except BaseException:  # a Rust panic too (pyo3's PanicException): the policy, else a random move, loudly
+            d = game.decide(play, clock)
+        except BaseException:  # a Rust panic too (pyo3's PanicException)
             log.exception("game %s: decision failed; playing the policy", self.gid)
             try:
-                d = game.decide(replace(play, mode="human", temperature=1.0), None, clock)
-            except BaseException:
-                log.exception("game %s: the policy failed too; playing a random move", self.gid)
-                legal = list(game.board.legal_moves)
-                d = Decision(random.choice(legal).uci(), 0.0, (0, 1, 0), 0.0)
+                d = game.decide(replace(play, mode="human", temperature=1.0), clock)
+            except BaseException as e:  # play() tries again, and resigns after ERRORS
+                self.bot.word(False)
+                raise RuntimeError("the policy failed too") from e
+        self.bot.word(True)
         spent = time.monotonic() - start
         self.stats.append(spent)
-        searched = (
-            f" search {d.sims} {1000 * d.searched:.0f} ms{' stopped' if d.stopped else ' cut' if d.cut else ''}"
-            if d.sims
-            else ""
-        )
+        searched = f" search {d.searched}/{d.asked} {1000 * d.seconds:.0f} ms" if d.asked else ""
         log.info("game %s ply %d: %s p=%.2f wdl=%.2f/%.2f/%.2f %.0f ms think %.1f s%s%s", self.gid, n, d.move,
                  d.probability, *d.wdl, 1000 * spent, d.think, searched, "; resigning" * d.resign)  # fmt: skip
         if d.resign:

@@ -9,22 +9,30 @@ reduce-scatters them (BF16, averaged, in flight until the next layer's backward)
 keeps whole experts: state_dict() gathers them, load_state_dict slices them (same world size).
 Schedule knobs (the same collectives on the same data, bitwise): DEPTH layers gathered ahead in forward, start() and
 backward_start() launch a pass's first gather early, HOLD keeps a forward's gather for the backward outside checkpoints.
+LINK (model.hostlink): the same traffic by copies through the host's memory.
 """
+
+from typing import Optional
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from allie.model import moe_kernels
+from allie.model import hostlink, moe_kernels
 
 SHARDED = []  # every sharded MoE layer, each model's in forward order
 DEPTH = 1  # layers the forward gathers ahead (train.trainer --shard-prefetch)
 # layers out of a checkpoint save their forward's gathered experts, not their shards: no gather in their backward
 # (train.trainer --shard-hold; 0.8 GB per such layer at width 2048, held from its forward to its backward)
 HOLD = False
+# one gather of a layer's experts and one reduce-scatter of their grads a step, not a micro-batch (train.trainer --comm-once)
+ONCE = False
+LAST = True  # the step's last micro-batch is running
+LINK = None
+_held = {}  # ONCE: layer position -> its gathered up, down until the optimizer step
 _span = []  # per layer: its model's first and end positions
 _ready = {}  # layer position -> (works, up, down): all-gathers in flight
-_pending = []  # (work, shard, its grad, the whole grads it reads): reduce-scatters in flight
+_pending = []  # (works, shards, their grads, the whole grads they read): reduce-scatters in flight
 
 
 def shard(layers):
@@ -34,9 +42,9 @@ def shard(layers):
     _span.extend([(lo, len(SHARDED))] * len(layers))
     for i, m in enumerate(layers):
         assert m.experts % w == 0, f"{m.experts} experts over {w} ranks"
-        n = m.experts // w
         for name in ("up", "down"):
             old = getattr(m, name)
+            n = len(old) // w
             p = nn.Parameter(old.data[r * n : (r + 1) * n].clone())
             p.__dict__.update(old.__dict__)
             p.local = True  # a rank-local NorMuon steps it, no replica to reduce over
@@ -49,7 +57,7 @@ def _slice(m, state, prefix, *_):
     r = dist.get_rank()
     for name in ("up", "down"):
         t, n = state[prefix + name], getattr(m, name).shape[0]
-        assert t.shape[0] == m.experts, "model.pt keeps whole experts"
+        assert t.shape[0] == n * dist.get_world_size(), "model.pt keeps whole experts"
         state[prefix + name] = t[r * n : (r + 1) * n]
 
 
@@ -57,8 +65,24 @@ def _whole(p):
     return p.new_empty((p.shape[0] * dist.get_world_size(), *p.shape[1:]))
 
 
+def link():
+    """The traffic by model.hostlink from now on."""
+    global LINK
+    assert ONCE and HOLD
+    LINK = hostlink.Link([(m.up.detach(), m.down.detach()) for m in SHARDED])
+    publish()
+
+
+def publish():
+    """After the experts' optimizer step."""
+    if LINK:
+        LINK.publish()
+
+
 def _launch(i):
     m = SHARDED[i]
+    if LINK:
+        return LINK.fetch(i)
     out = [_whole(p) for p in (m.up, m.down)]
     works = [dist.all_gather_into_tensor(t, p.detach(), async_op=True) for t, p in zip(out, (m.up, m.down))]
     return works, *out
@@ -70,12 +94,18 @@ def gather(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Layer pos's whole experts from its shards up, down (dep orders the call: its input, or in backward its
     output grad), then the gather of the layer that runs next: pos + step, or pos - 1 in a checkpoint's recompute."""
+    if pos in _held:
+        return _held[pos]
     works, up, down = _ready.pop(pos, None) or _launch(pos)
     for w in works:
         w.wait()
+    if ONCE and not torch.is_inference_mode_enabled():  # a backward cannot save inference tensors
+        _held[pos] = up, down
     step = -1 if moe_kernels.REPLAY else step
-    for d in range(1, (DEPTH if step > 0 else 1) + 1):
-        prefetch(pos + d * step, pos)
+    lo, end = _span[pos]
+    ahead = range(pos + 1, end) if step > 0 else range(pos - 1, lo - 1, -1)
+    for nxt in [i for i in ahead if not SHARDED[i].idle][: DEPTH if step > 0 else 1]:
+        prefetch(nxt, pos)
     return up, down
 
 
@@ -83,7 +113,7 @@ def prefetch(nxt, pos):
     """Launch layer nxt's gather for the layer pos's pass reaches next; never in backward for a layer HOLD kept."""
     lo, end = _span[pos]
     held = nxt < pos and HOLD and SHARDED[nxt].remat
-    if lo <= nxt < end and nxt not in _ready and not held:
+    if lo <= nxt < end and nxt not in _ready and nxt not in _held and not held:
         _ready[nxt] = _launch(nxt)
 
 
@@ -92,14 +122,17 @@ def _(up, down, dep, pos, step):
     return _whole(up), _whole(down)
 
 
-def finish():
-    """Wait for the reduce-scatters in flight and keep each shard's grad: BF16 until a second micro-batch's arrives,
-    then FP32 sums (the replicated rows' copy and adds, without their memory at one micro-batch a step)."""
-    while _pending:
-        work, p, g, _ = _pending.pop(0)
-        work.wait()
-        p.part = g if p.fresh else p.part.float().add_(g)
-        p.fresh = False
+def finish(left=0):
+    """Wait for the reduce-scatters in flight, but the last `left` layers', and keep each shard's grad: BF16 until a second
+    micro-batch's arrives, then FP32 sums (the replicated rows' copy and adds, without their memory at one micro-batch a
+    step)."""
+    while len(_pending) > left:
+        works, ps, gs, _ = _pending.pop(0)
+        for w in works:
+            w.wait()
+        for p, g in zip(ps, gs):
+            p.part = g if p.fresh else p.part.float().add_(g)
+            p.fresh = False
 
 
 def reset():
@@ -109,11 +142,14 @@ def reset():
         for w in works:
             w.wait()
     _ready.clear()
+    _held.clear()
+    if LINK:  # has published them
+        torch.cuda.current_stream().wait_stream(LINK.to)
 
 
 def start(layers):
     """After the optimizer step: the next forward's first gathers (layers: a model's MoE layers in forward order)."""
-    for m in layers[:DEPTH]:
+    for m in layers if LINK else layers[:DEPTH]:
         prefetch(m.pos, m.pos)
 
 
@@ -130,27 +166,45 @@ def backward_start(layers):
 def wgrad(
     grad: torch.Tensor, y: torch.Tensor, gates: torch.Tensor, order: torch.Tensor,
     offsets: torch.Tensor, dpre: torch.Tensor, x: torch.Tensor, up: torch.Tensor,
-    se: torch.Tensor, pos: int, k: int,
+    se: torch.Tensor, pos: int, k: int, table: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:  # fmt: skip
     """moe_kernels.Routed's expert grads, reduce-scattered into layer pos's shards (in flight on return; the
     previous layer's, which overlapped this layer's backward, finish first), and its input grad."""
-    m = SHARDED[pos]
-    ddown = moe_kernels.down_wgrad(grad, y, gates, order, offsets)
-    dup = moe_kernels.up_wgrad(dpre, x, order, offsets, k).transpose(1, 2)
-    if _pending:
-        finish()
-    else:
-        torch.autograd.Variable._execution_engine.queue_callback(finish)
-    for full, p in ((dup, m.up), (ddown, m.down)):
-        g = full.new_empty(p.shape)
-        work = dist.reduce_scatter_tensor(g, full, op=dist.ReduceOp.AVG, async_op=True)
-        _pending.append((work, p, g, full))
-    return moe_kernels.input_grad(dpre, up, se, order, k)
+    up_sum, down_sum = totals(pos)
+    ddown = moe_kernels.down_wgrad(grad, y, gates, order, offsets, down_sum, down_sum is not None)
+    dup = moe_kernels.up_wgrad(dpre, x, order, offsets, k, up_sum, up_sum is not None).transpose(1, 2)
+    reduce(pos, dup, ddown)
+    return moe_kernels.input_grad(dpre, up, se, order, k, table)
 
 
 @wgrad.register_fake
-def _(grad, y, gates, order, offsets, dpre, x, up, se, pos, k):
+def _(grad, y, gates, order, offsets, dpre, x, up, se, pos, k, table=None):
     return torch.empty_like(x)
+
+
+def totals(pos):
+    """Layer pos's up and down: their grads so far this step (ONCE), or None."""
+    return [getattr(p, "total", None) if ONCE else None for p in (SHARDED[pos].up, SHARDED[pos].down)]
+
+
+def reduce(pos, *fulls):
+    """Layer pos's whole grads of up and down into its shards, in flight on return."""
+    ps = SHARDED[pos].up, SHARDED[pos].down
+    if _pending:
+        finish(hostlink.SLOTS - 1 if LINK else len(SHARDED) * ONCE)  # ONCE: the whole grads are there anyway
+    else:
+        torch.autograd.Variable._execution_engine.queue_callback(finish)
+    if ONCE:
+        for p, g in zip(ps, fulls):
+            p.total = None if LAST else g
+    if LAST or not ONCE:
+        if LINK:
+            works, gs = LINK.exchange(pos, fulls)
+        else:
+            gs = [g.new_empty(p.shape) for g, p in zip(fulls, ps)]
+            average = dict(op=dist.ReduceOp.AVG, async_op=True)
+            works = [dist.reduce_scatter_tensor(g, full, **average) for g, full in zip(gs, fulls)]
+        _pending.append((works, ps, gs, fulls))
 
 
 class Routed(torch.autograd.Function):
@@ -162,7 +216,7 @@ class Routed(torch.autograd.Function):
         pre, y = moe_kernels.up(x, up.transpose(1, 2), order, offsets, k)
         saved = x, se, order, offsets, gates, pre, y
         ctx.k, ctx.pos, ctx.remat = k, pos, remat and not HOLD
-        if remat or not moe_kernels.SAVE_EXPANDED:
+        if remat or moe_kernels.DGATES or not moe_kernels.SAVE_EXPANDED:
             ctx.save_for_backward(*saved, *((up_s, down_s) if ctx.remat else (up, down)))
             return moe_kernels.routed_out(y, down, se, order, gates)
         expanded = moe_kernels.scatter(y, down, se, order, y.shape[1])
@@ -176,10 +230,11 @@ class Routed(torch.autograd.Function):
             up, down = gather(up, down, grad, ctx.pos, -1)
         if kept:
             dgates = (kept[0].view(*gates.shape, -1) @ grad.unsqueeze(-1)).squeeze(-1)
-        else:
+        elif not moe_kernels.DGATES:
             dgates = moe_kernels.gates_grad(y, down, se, order, grad, ctx.k)
         del kept
-        dpre = moe_kernels.dx(grad, down.permute(0, 2, 1), gates, order, offsets, pre)
+        dpre, dg = moe_kernels.dx(grad, down.permute(0, 2, 1), gates, order, offsets, pre)
+        dgates = dg if moe_kernels.DGATES else dgates
         dh = wgrad(grad, y, gates, order, offsets, dpre, x, up, se, ctx.pos, ctx.k)
         return dh, None, None, None, None, None, None, dgates, None, None
 

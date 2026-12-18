@@ -1,9 +1,10 @@
 """Stratified evaluation set from one held-out Lichess month: strat-eval-v1 (July 2026 in data-v1) by default,
-strat-eval-v2 (September 2026) with --store heldout-2026-09/store/2026-09 --out strat-eval-v2 --splits dev,dev_expert.
+strat-eval-v2 (September 2026) with --store DIR --out DIR. Ours left out the games of some private lists (--splits), so the same call
+draws other games: the published files are the ones to score on.
 
 Cells are format {bullet, blitz, rapid, classical} x mover Elo {<1400, 1400-2000, 2000-2400, >=2400}.
 Each cell gets ~TARGET scored moves drawn uniformly from rated human moves in that cell: the first
-frac_cell x games of every pre-shuffled bucket. Dev/test games, validation leaks and BOT movers are
+frac_cell x games of every pre-shuffled bucket. Games of --splits, validation leaks and BOT movers are
 never scored. Whole games are packed into 1025-token rows padded with BOS; labels[i, j] is the cell
 of token j of row i (-1 = unscored), so target j of the evaluator uses labels[:, 1:].
 """
@@ -30,7 +31,7 @@ CELLS = [f"{f}/{b}" for f in FORMATS for b in BANDS]
 TARGET = 100_000
 
 
-def excluded(splits=("dev", "dev_expert", "test", "test_expert")):
+def excluded(splits):
     ids = set()
     for s in splits:
         for line in open(SPLITS / f"{s}.jsonl"):
@@ -146,11 +147,11 @@ def pack(games, side):
     return rows, rlab, None
 
 
-def build(side=None, month=MONTH, out=OUT, splits=None):
+def build(side=None, month=MONTH, out=OUT, splits=()):
     """side ("clocks" or "feats") reruns the same deterministic selection, checks the rows are
     byte-identical to strat.npz and writes the aligned side channel (clocks() or data.mix.Games.feats,
     no dropout) to <side>.npz."""
-    skip = excluded(splits) if splits else excluded()
+    skip = excluded(splits)
     games, frac, total = select(month, skip, side)
     rows, rlab, rclk = pack(games, side)
     if side:
@@ -193,8 +194,9 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, default=OUT)
     p.add_argument(
         "--splits",
+        default=(),
         type=lambda s: tuple(s.split(",")),
-        help="dev/test splits whose games are excluded (default all four)",
+        help="NAME,...: lists of games to leave out, data/NAME.jsonl",
     )
     a = p.parse_args()
     build(a.side, a.store, a.out, a.splits)

@@ -44,7 +44,7 @@ def refused(fn):
 
 
 def grammar():
-    ok = cm.tail(HARD) == (0.9, SINCE, 1.0) and cm.tail(SOFT) == (0.9, SINCE, 0.75)
+    ok = cm.tail(HARD) == (0.9, SINCE, 1.0, False) and cm.tail(SOFT) == (0.9, SINCE, 0.75, False)
     ok &= cm.tail(TABLE) is None and cm.marks(HARD) == cm.marks(SOFT) == (0.0, 0.9)
     ok &= cm.same_until(HARD, TABLE, 0.9) and cm.same_until(HARD, SOFT, 0.9)
     ok &= cm.same_until(f"{HARD}+otb_x2", f"{TABLE}+otb_x2", 0.5)

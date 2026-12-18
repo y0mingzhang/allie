@@ -1,0 +1,2 @@
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v3"]  # AVX2 and FMA: the bot's CPU, and every x86 server's since 2015

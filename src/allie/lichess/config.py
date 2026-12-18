@@ -4,7 +4,7 @@ import tomllib
 from dataclasses import dataclass, field, fields
 
 from .chat import Chat
-from .engine import Play
+from .engine import MODES, REPO, Play
 
 
 @dataclass
@@ -23,13 +23,11 @@ class Challenge:
 
 @dataclass
 class Config:
-    model: str = "yimingzhang/allie-2.1"  # Hugging Face repo or directory (config.json, weights)
-    device: str = "cpu"
-    dtype: str = "bfloat16"
-    threads: int = 0  # CPU threads: the Rust engine's, else torch's (0: torch's default within one socket)
-    active_experts: int = 0  # routed experts per token (0: all 16; 8 is faster)
-    int8: bool | None = None  # int8 block matrices (None: on CPU): half the memory, faster
-    backend: str = ""  # CPU: "rust" (the Rust engine, the default; "fast" too) or "torch" (the reference)
+    model: str = REPO  # directory or Hugging Face repo: model.safetensors, look.safetensors, strength.json
+    look: str = ""  # files to use instead of the model's look.safetensors (the lookahead's networks)
+    strength: str = ""  # and strength.json
+    threads: int = 0  # CPU threads (0: one a core of one NUMA node)
+    backend: str = "rust"  # or "torch": the reference, about 1 s a move
     url: str = "https://lichess.org"
     max_games: int = 4
     greeting: str = ""
@@ -64,10 +62,7 @@ def load(path, overrides=()):
             t = t.setdefault(s, {})
         t[key] = value
     c = build(Config, d)
-    p = c.play
-    from .engine import MODES
-
-    assert p.mode in MODES, f"play.mode: one of {sorted(MODES)}"
-    assert p.rating == "opponent" or isinstance(p.rating, int), p.rating
-    assert p.search in (0, 5, 8, 25, 128), "search: 0 or 5 / 8 / 25 / 128 simulations"
+    assert c.backend in ("rust", "torch"), 'backend: "rust" or "torch"'
+    assert c.play.mode in MODES, f"play.mode: one of {sorted(MODES)}"
+    assert c.play.rating == "opponent" or isinstance(c.play.rating, int), c.play.rating
     return c

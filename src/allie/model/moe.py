@@ -16,7 +16,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
-from allie.model import moe_kernels
+from allie.model import mirrored, mlp, moe_kernels, router
 from allie.model import shard as expert_shard
 
 # MoE.stats, per layer over the last step (train.trainer logs them as moe_<name>); dropped is always
@@ -180,10 +180,75 @@ def qb_book(hist: torch.Tensor, s: torch.Tensor, bias: torch.Tensor, idx: torch.
         hist.add_(qb_counts(s, bias, idx), alpha=STATS_REPS)
 
 
+@torch.no_grad()
+def reduce_stats(layers):
+    """rebalance()'s sums over ranks for every layer in two collectives, begun; returns what ends them."""
+    works = []
+    for ts in [t for m in layers for t in (m.load, *([m.mu_sum] if m.center else []))], [m.hist for m in layers]:
+        flat = torch.cat([t.flatten() for t in ts])
+        works.append((dist.all_reduce(flat, async_op=True), flat, ts))
+
+    @torch.no_grad()
+    def end(copy=True):
+        for work, flat, ts in works:
+            work.wait()
+            for t, f in zip(ts, flat.split([t.numel() for t in ts]) if copy else ()):
+                t.copy_(f.view_as(t))
+        return [flat for _, flat, _ in works]
+
+    return end
+
+
+@functools.cache
+def _rebalanced():
+    @torch.compile(dynamic=False, fullgraph=True)
+    def run(sums, hist, bias, mu, steps, edges, share, center):
+        """rebalance's new biases, mean router inputs and stats of layers' stacked sums; qb_shift, share = k / experts."""
+        e = bias.shape[1]
+        load, total = sums[:, : e + 4], sums[:, e + 4 :]
+        if center:
+            mean = total[:, :-1] / total[:, -1:].clamp(min=1)
+            mu = mu + (mean - mu) * (1 - center * (steps > 0).float())[:, None]
+        h, cum = hist.double(), hist.long().cumsum(2).double()
+        q = cum[:, :, -1:] * share
+        j = (cum < q).sum(2, keepdim=True).clamp(max=hist.shape[2] - 1)
+        hj = h.gather(2, j)
+        frac = ((q - cum.gather(2, j) + hj) / hj.clamp(min=1)).clamp(0, 1)
+        lo, hi = edges[j], edges[j + 1]
+        b = bias + (lo + frac * (hi - lo)).squeeze(2)
+        b = (b - b.mean(1, keepdim=True)).float()
+        load, (dropped, moved, tokens, margin) = load[:, :e], load[:, e:].unbind(1)
+        mean, tokens = load.sum(1).clamp(min=1) / e, tokens.clamp(min=1)
+        starved = (load < 0.1 * mean[:, None]).sum(1).float()
+        spread = b.amax(1) - b.amin(1)
+        top, low = load.amax(1) / mean, load.amin(1) / mean
+        stats = top, low, starved, dropped / (mean * e), moved / tokens, spread, margin / tokens
+        return b, mu, torch.stack(stats, 1)
+
+    return run
+
+
+@torch.no_grad()
+def rebalance(layers, sums, hist):
+    """Each layer's MoE.rebalance from reduce_stats' sums, in few kernels, for layers alike."""
+    of = lambda name: [getattr(m, name) for m in layers]  # noqa: E731
+    n, m = len(layers), layers[0]
+    names = ["bias", "mu", "stats"] if m.center else ["bias", "stats"]
+    state = (
+        [torch.stack(of(k)) for k in ("bias", "mu", "mu_steps")] if m.center else [torch.stack(of("bias")), None, None]
+    )
+    args = qb_edges(hist.device), m.topk / m.experts, m.center
+    new = [v for v in _rebalanced()(sums.view(n, -1), hist.view(n, m.experts, -1), *state, *args) if v is not None]
+    torch._foreach_copy_([t for k in names for t in of(k)], [t for v in new for t in v.unbind()])
+    if m.center:
+        torch._foreach_add_(of("mu_steps"), 1)
+    torch._foreach_zero_([t for k in ("load", "hist", *["mu_sum"] * (m.center > 0)) for t in of(k)])
+
+
 class MoE(nn.Module):
     def __init__(
         self, dim, experts, topk, expert_hidden, shared_hidden, init=0.02, router_lr_mul=0.1, seq=0.0,
-        center=0.0, gate_floor=0.0, log_gates=False,
+        center=0.0, gate_floor=0.0, log_gates=False, latent=0,
     ):  # fmt: skip
         super().__init__()
         assert topk < experts
@@ -193,9 +258,14 @@ class MoE(nn.Module):
         self.router = nn.Parameter(torch.randn(experts, dim) * init)
         # one 3D tensor per layer for all experts (per-expert tensors cost a kernel each per step);
         # up rows: gate then value
-        self.up = nn.Parameter(torch.empty(experts, 2 * expert_hidden, dim))
-        self.up.data.uniform_(-bound, bound)
-        self.down = nn.Parameter(torch.zeros(experts, expert_hidden, dim))
+        inner = latent or dim
+        self.up = nn.Parameter(torch.empty(experts, 2 * expert_hidden, inner))
+        self.up.data.uniform_(-bound * (dim / inner) ** 0.5, bound * (dim / inner) ** 0.5)
+        self.down = nn.Parameter(torch.zeros(experts, expert_hidden, inner))
+        self.latent = latent
+        if latent:  # the routed experts read and write this many linear combinations of the stream
+            self.lat_in, self.lat_out = (nn.Parameter(torch.randn(latent, dim) * dim**-0.5) for _ in range(2))
+            self.lat_in.label = self.lat_out.label = "moe_latent"
         self.shared = shared_hidden > 0
         if self.shared:
             self.shared_up = nn.Parameter(torch.empty(2 * shared_hidden, dim).uniform_(-bound, bound))
@@ -218,6 +288,7 @@ class MoE(nn.Module):
         hist = torch.zeros(experts, moe_kernels.QB_BINS, dtype=torch.int32)
         self.register_buffer("hist", hist, persistent=False)
         self.remat = True  # moe_kernels.routed's: False where a checkpoint recomputes the layer
+        self.idle = False  # in a block that does not run yet (model.nanogpt.TrainingManager.grow)
         self.pos = None  # expert_shard.SHARDED position once its experts are sharded
         # center: EMA decay of the mean router input mu, subtracted before the router (0: off). A shared
         # input direction makes W_j . mu a per-expert constant that saturates the sigmoid scores. mu
@@ -232,6 +303,20 @@ class MoE(nn.Module):
         self.gate_floor = gate_floor
         # log_gates: the same gates (and balance-loss affinities) as softmaxes of log-sigmoid scores, which never divide
         self.log_gates = log_gates
+        self.split = mirrored.ON
+        if self.split:  # everything in even and odd halves but the router, which reads the even one
+            assert not latent and self.shared
+            for name in ("router", "up", "down", "shared_up", "shared_down"):
+                w = getattr(self, name)
+                v = w.data[..., : dim // 2] * 2**0.5
+                if name in ("up", "down"):
+                    v = v.unflatten(1, (2, -1)).transpose(0, 1).flatten(0, 1)
+                elif name != "router":
+                    v = v.unflatten(0, (2, -1))
+                v = nn.Parameter(v.contiguous())
+                v.label, v.lr_mul, v.wd_mul = w.label, getattr(w, "lr_mul", 1.0), getattr(w, "wd_mul", 1.0)
+                setattr(self, name, v)
+            dim //= 2
         if center:
             self.register_buffer("mu", torch.zeros(dim))
             self.register_buffer("mu_steps", torch.zeros(()))
@@ -242,8 +327,11 @@ class MoE(nn.Module):
         shape, d = x.shape, x.shape[-1]
         h = x.reshape(-1, d)
         t, e, k = h.shape[0], self.experts, self.topk
+        if router.FUSED and self.training:
+            return self.fused(h).view(shape)
         g = torch.promote_types(h.dtype, torch.float32)  # FP32 gate, as DeepSeek-V3
-        z = F.linear(h.to(g) - self.mu if self.center else h.to(g), self.router.to(g))
+        r = h[:, : self.router.size(1)].to(g)
+        z = F.linear(r - self.mu if self.center else r, self.router.to(g))
         s = torch.sigmoid(z)
         # the kernel holds a row of experts in registers, its sorting network 32 picks
         if k < 32 and (e <= 128 or moe_kernels.TUNED and e <= 256):
@@ -259,11 +347,21 @@ class MoE(nn.Module):
         order = (flat.to(torch.uint8) if moe_kernels.TUNED and e <= 256 else flat).argsort(stable=True)
         count = counts(flat[order], e)
         route = idx.shape[1], flat[order], order, count.cumsum(0), w.type_as(h), self.remat
+        x = F.linear(h, self.lat_in.type_as(h)) if self.latent else h
+        if self.split:
+            assert not self.training
+            ws = self.up, self.down
+            ws = ws if self.pos is None else expert_shard.gather(*ws, h, self.pos, 1)
+            up, down = (mirrored.whole(w.unflatten(0, (2, -1)), n).type_as(h) for w, n in zip(ws, (2, 1)))
+            out = mirrored.pair(moe_kernels.routed(mirrored.pair(h), up.transpose(1, 2), down, *route))
+            return (out + mlp.split_swiglu(h, self.shared_up.type_as(h), self.shared_down.type_as(h))).view(shape)
         if self.pos is None:
             up, down = self.up.type_as(h), self.down.type_as(h)
-            out = moe_kernels.routed(h, up.transpose(1, 2), down, *route)
+            out = moe_kernels.routed(x, up.transpose(1, 2), down, *route)
         else:
-            out = expert_shard.routed(h, self.up, self.down, *route, self.pos)
+            out = expert_shard.routed(x, self.up, self.down, *route, self.pos)
+        if self.latent:
+            out = F.linear(out, self.lat_out.T.type_as(h))
         if self.training:
             with torch.no_grad():
                 val, top = stats or stats_topk(s, k + 1)
@@ -302,6 +400,25 @@ class MoE(nn.Module):
             out = AddLoss.apply(out, loss)
         return out
 
+    def fused(self, h):
+        """forward, training, by model.router."""
+        assert self.log_gates and self.shared and not self.latent
+        t, e, k = len(h), self.experts, self.topk
+        mu = self.mu if self.center else None
+        even = h[:, : self.router.size(1)]
+        z, idx, gates, sel = router.route(even.detach(), self.router, mu, self.bias, k, self.hist)
+        with torch.no_grad():
+            self.load[:e].add_(sel.sum(0))
+            self.load[e + 2].add_(t)
+            if self.center:
+                some = even[:: router.SAMPLE]
+                self.mu_sum.add_(torch.cat((some.float().sum(0), some.new_full((1,), len(some), dtype=torch.float32))))
+        ws = (p.type_as(h) for p in (self.up, self.down, self.shared_up, self.shared_down))
+        coef = self.seq * (dist.get_world_size() / 8) * e / k / router.ROW
+        if self.split:
+            return router.SplitExperts.apply(h, self.router, *ws, mu, z, idx, gates, sel, coef, self.pos)
+        return router.Experts.apply(h, self.router, *ws, mu, z, idx, gates, sel, coef, self.pos)
+
     def floored(self, total):
         return total.clamp_min(self.gate_floor) if self.gate_floor else total
 
@@ -311,20 +428,22 @@ class MoE(nn.Module):
         return F.silu(a) * b
 
     @torch.no_grad()
-    def rebalance(self):
-        """After an optimizer step: set the bias that balances the step's routes (qb_shift)."""
-        dist.all_reduce(self.load)
+    def rebalance(self, reduce=True):
+        """After an optimizer step: set the bias that balances the step's routes (qb_shift); reduce: sum them over
+        ranks first (else reduce_stats has)."""
+        all_reduce = dist.all_reduce if reduce else lambda t: None
+        all_reduce(self.load)
         e = self.experts
         load = self.load[:e]
         dropped, moved, tokens, margin = self.load[e:]
         mean = load.sum().clamp(min=1) / e
-        dist.all_reduce(self.hist)
+        all_reduce(self.hist)
         b = self.bias + qb_shift(self.hist, self.topk)
         self.bias.copy_(b - b.mean())
         self.hist.zero_()
         tokens = tokens.clamp(min=1)
         if self.center:  # the first step takes its mean outright
-            dist.all_reduce(self.mu_sum)
+            all_reduce(self.mu_sum)
             beta = torch.where(self.mu_steps > 0, self.center, 0.0)
             self.mu.lerp_(self.mu_sum[:-1] / self.mu_sum[-1].clamp(min=1), 1 - beta)
             self.mu_steps += 1

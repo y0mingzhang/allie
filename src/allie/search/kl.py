@@ -10,7 +10,7 @@ best-first in network calls: each call evaluates every root's unexpanded moves o
 product of the policies along their path, the root's own moves weighted by sqrt(p (1 - p)) (how
 allie.search's coverage spreads its simulations).
 
-A bridge is an oracle's node evaluator (allie.search.moe_oracle.MoEHandles, allie.lichess.tree.Nodes):
+A bridge is an oracle's node evaluator (allie.search.moe_oracle.MoEHandles):
 root_logits for roots 0..n-1 and a call mapping (node, parent, token, length) rows to their logits, each
 node evaluated once. Positions are allie.search.native boards (legal(), child(token), outcome()).
 """

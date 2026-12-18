@@ -11,13 +11,8 @@ The scripts behind the results the docs cite, kept as they ran (they read and wr
   (`tables.md`, `report.json`, `pareto.png`), including the annealed model's numbers in DETAILS.
 - `recent_share.py`: a recipe table's estimated token share from recent Lichess months per format x Elo cell, and the
   passes a `data.mix` recent tail (`recentNN(YYYY-MM[,p=P])`) gives each bucket's recent games against the table's cap.
-- `elo_strength/`: the calibrated bot's rule (`allie.lichess.calibration`). Positions from held-out games
-  (`calib_positions.py`), Stockfish on every legal move (`calib_mpv.py`, with `play.py`'s engine wrapper), the
-  coverage ladders and the output calibration of `calibration-allie-2.0.json` (`calib_search.py`,
-  `calib_outcal.py`), the KL search's GPU export at each position's affordable budget (`calib_kl.py` on
-  `calib_kl_subsets.py`), and the joint fit with the README figure's data (`calib_unified.py` on `calib_cells.py`,
-  `calib_fit.py`, `calib_rule.py`, `calib_plotdata.py`).
-- `lichess/`: the bot's checks and measurements: its model against the training forward (`parity.py`), speed
-  (`speed.py`), search cost under load (`search_load.py`, `search_profile.py`), tree reuse between moves
-  (`reuse_fraction.py`), human think times and resignations behind `behaviour.json` (`human.py`) and chat dry
-  runs (`chat_dryrun.py`).
+- `strength_positions.py`: the human moves, with Stockfish's evals of the legal ones, that `allie.testtime.calibrate` fits the bot's strength on
+  (published, see [DETAILS](../docs/DETAILS.md#reproducing-allie-22)). Allie 2.1's calibrated play was fitted by `analysis/elo_strength` at commit 53e4de8f.
+- `lichess/`: the bot's checks and measurements: Allie 2.2 and its lookahead position by position against the reference (`parity.py`), bots
+  that are killed while they play on a mock server (`soak.py`), human think times, resignations and draws behind `behaviour.json` (`human.py`), the
+  live bot's score (`live_score.py`) and the chat (`chat_dryrun.py`, `chat_elo.py`).

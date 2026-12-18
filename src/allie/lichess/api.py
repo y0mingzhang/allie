@@ -1,29 +1,22 @@
 """Allie move prediction: load once, then ask for move probabilities at any rating and clock.
 
-    from allie.lichess.api import Allie
-    allie = Allie.from_pretrained()  # yimingzhang/allie-2.1 from the Hub, or an export directory
-    allie.predict("1. e4 e5 2. Nf3", white_elo=1800, black_elo=1750, time_control="180+2")
-
-Self-contained (torch, numpy, python-chess and this directory's model.py, its fast paths and tokens.py),
-so the Hugging Face release ships it as is.
+from allie.lichess.api import Allie
+allie = Allie.from_pretrained()  # yimingzhang/allie-2.2 from the Hub, or a directory
+allie.predict("1. e4 e5 2. Nf3", white_elo=1800, black_elo=1750, time_control="180+2")
+allie.predict("1. e4 e5 2. Nf3", 1800, 1750, "180+2", search=64)  # Allie 2.2S: after a look at 64 positions
 """
 
 import io
 import re
-from pathlib import Path
+from itertools import accumulate
 
 import chess
 import chess.pgn
 import numpy as np
-import torch
 
-from .model import Cache, Model, step
-from .tokens import HEADER, MOVE_ID, START, advance, features, fill, header
-
-REPO = "yimingzhang/allie-2.1"
-TIME, WDL = slice(2350, 2413), slice(2413, 2416)
-# seconds at the centre of each think-time bin: 0..15 exact, then log-spaced
-CENTRES = np.r_[np.arange(16), 16 * np.exp(np.arange(47) / 7.06)]
+from .behaviour import CENTRES, FORMATS, speed
+from .engine import REPO, Engine, corrections, places
+from .tokens import HEADER, MOVE_ID, features, fill, header
 
 
 def parse_moves(moves):
@@ -64,60 +57,36 @@ def parse_time_control(tc):
     return int(tc[0]), int(tc[1])
 
 
-def resolve(name, **hub):
-    """A local directory with config.json and model.safetensors, downloading a Hugging Face
-    repo's into the Hub cache first."""
-    if Path(name).is_dir():
-        return Path(name)
-    from huggingface_hub import snapshot_download
-
-    files = ["config.json", "model.safetensors"]
-    return Path(snapshot_download(name, allow_patterns=files, **hub))
-
-
 class Allie:
-    """Allie on CPU or GPU. predict() and play() reuse the key-value cache of a recent call
-    whose game they extend, so asking move after move in one game costs one or two new tokens."""
+    """predict() and play() go on from a recent call's game where they can, so asking move after move in one game
+    reads one or two new positions."""
 
-    def __init__(self, model, sessions=4):
-        self.model, self.sessions, self.keep = model, [], sessions
+    def __init__(self, engine, sessions=4):
+        self.engine, self.sessions, self.keep = engine, [], sessions
 
     @classmethod
-    def from_pretrained(cls, name=REPO, device=None, dtype=None, int8=None, active_experts=None,
-                        backend=None, threads=None, **hub):  # fmt: skip
-        """name: a Hugging Face repo or a local directory with config.json and
-        model.safetensors. device: default CUDA if available. int8: int8 weights, the default
-        on CPU (half the memory, faster). active_experts: route each token through only this many
-        of its 16 experts (faster, slightly less accurate). backend: "rust" (the Rust engine,
-        the CPU default; "fast" too) or "torch" (the PyTorch reference). threads: the Rust engine's threads
-        (default torch's count, within one NUMA node). hub: revision, cache_dir, token, ...
-        for huggingface_hub.snapshot_download."""
-        path = resolve(name, **hub)
-        device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        dtype = dtype or torch.bfloat16
-        if int8 is None:
-            int8 = device.type == "cpu" and dtype == torch.bfloat16
-        return cls(Model(path, device, dtype, active_experts, int8, backend, threads))
+    def from_pretrained(cls, name=REPO, **options):
+        """name: a Hugging Face repo or a local directory; options: Engine.load's."""
+        return cls(Engine.load(name, **options))
 
-    def analyze(self, moves=(), white_elo=1500, black_elo=1500, time_control=None,
-                clocks=None):  # fmt: skip
+    def analyze(self, moves=(), white_elo=1500, black_elo=1500, time_control=None, clocks=None, search=0):
         """The position after `moves`, as a player of the mover's rating would see it:
         moves: probabilities of each legal move (UCI, most likely first); wdl: the mover's
         win / draw / loss probabilities; think_time: expected seconds on this move.
         time_control: "180+2" or (base, increment) in seconds, None if unknown. clocks: each
         mover's time left after each move in seconds (None entries unknown); PGN %clk comments
-        fill it. Without clocks the model reads them as unknown, as in its clockless games."""
+        fill it. Without clocks the model reads them as unknown, as in its clockless games.
+        search: positions to look at first, 0 or 16 to 256 (engine.net.sizes)."""
         ucis, pgn_clocks = parse_moves(moves)
         clocks = list(clocks) if clocks is not None else pgn_clocks
         if len(clocks) != len(ucis):
             raise ValueError(f"{len(clocks)} clocks for {len(ucis)} moves")
-        clocks = [None if c is None else int(c) for c in clocks]
+        clocks = [None if c is None else int(c + 0.5) for c in clocks]
         base, inc = parse_time_control(time_control)
         # no clock at all reads as the model's clockless games (the header keeps the time
         # control); gaps between known clocks are filled
         known = base if any(c is not None for c in clocks) or not ucis else None
-        clocks = fill(clocks, known)
-        board = chess.Board()
+        clocks, board = fill(clocks, known), chess.Board()
         for m in ucis:
             board.push_uci(m)
         legal = [m.uci() for m in board.legal_moves]
@@ -127,29 +96,29 @@ class Allie:
         feats = [
             features(p - HEADER + 1, known, inc, clocks) if p >= HEADER - 1 else [-1] * 3 for p in range(len(tokens))
         ]
-        z = self._logits(tokens, feats).double()
-        p = torch.softmax(z[[MOVE_ID[m] for m in legal]], 0).tolist()
-        order = sorted(range(len(legal)), key=lambda i: -p[i])
-        t = torch.softmax(z[TIME], 0).numpy()
+        net = self._game(tokens, 3 if base is None else FORMATS[speed(base, inc)])
+        word = net.read(tokens, feats)
+        lp = word["lp"][places(legal)].astype(float)
+        if search and len(legal) > 1:
+            lp += corrections(net.search(search), legal)
+        p = np.exp(lp - np.logaddexp.reduce(lp)).tolist()
         return dict(
-            moves={legal[i]: p[i] for i in order},
-            wdl=tuple(torch.softmax(z[WDL], 0).tolist()),
-            think_time=float(t @ CENTRES) if len(ucis) >= 2 else None,
+            moves={legal[i]: p[i] for i in np.argsort(-lp, kind="stable")},
+            wdl=tuple(word["wdl"].tolist()),
+            think_time=float(word["time"] @ CENTRES) if len(ucis) >= 2 else None,
         )
 
-    def predict(self, moves=(), white_elo=1500, black_elo=1500, time_control=None,
-                clocks=None):  # fmt: skip
+    def predict(self, *args, **kw):
         """{legal move (UCI): probability}, most likely first. Arguments as analyze()."""
-        return self.analyze(moves, white_elo, black_elo, time_control, clocks)["moves"]
+        return self.analyze(*args, **kw)["moves"]
 
     def play(self, moves=(), elo=1500, opponent_elo=None, time_control=None, clocks=None,
-             temperature=1.0, rng=None):  # fmt: skip
+             temperature=1.0, rng=None, search=0):  # fmt: skip
         """A move (UCI) for the side to move, sampled as a player rated `elo` would play it
         (temperature 0: the most likely move)."""
-        n = len(parse_moves(moves)[0])
         them = elo if opponent_elo is None else opponent_elo
-        white, black = (elo, them) if n % 2 == 0 else (them, elo)
-        p = self.predict(moves, white, black, time_control, clocks)
+        white, black = (elo, them) if len(parse_moves(moves)[0]) % 2 == 0 else (them, elo)
+        p = self.predict(moves, white, black, time_control, clocks, search)
         if not temperature >= 0:
             raise ValueError("temperature must be a number >= 0")
         if temperature == 0:
@@ -160,36 +129,17 @@ class Allie:
         rng = rng or np.random.default_rng()
         return list(p)[rng.choice(len(w), p=w / w.sum())]
 
-    def _logits(self, tokens, feats):
-        """Logits at the last token, extending the cached game that shares the longest prefix."""
-        best, n = None, 0
-        for s in self.sessions:
-            k = 0
-            for a, b, fa, fb in zip(s["tokens"], tokens, s["feats"], feats):
-                if a != b or fa != fb:
-                    break
-                k += 1
-            if k > n:
-                best, n = s, k
-        if best is None:
-            best = dict(cache=Cache(self.model), tokens=[], feats=[], boards=[])
-            self.sessions = [best, *self.sessions][: self.keep]
-        # at least the last token, for its logits; never past what the cache really holds
-        n = min(n, len(tokens) - 1, best["cache"].n)
-        best["cache"].truncate(n)
-        boards = best["boards"][:n] or [START]
-        while len(boards) < len(tokens):
-            p = len(boards)
-            boards.append(advance(boards[-1], tokens[p]) if p >= HEADER else START)
-        b = np.frombuffer(b"".join(boards[n:]), np.uint8).reshape(-1, 68)
-        x = torch.tensor(tokens[n:]), torch.tensor(feats[n:], dtype=torch.float32), torch.tensor(b)
-        try:
-            z = step(self.model, [(best["cache"], *x)])[0].cpu()
-        except BaseException:
-            self.sessions.remove(best)  # its cache may be half written
-            raise
-        best |= dict(tokens=tokens, feats=feats, boards=boards)
-        return z
+    def _game(self, tokens, form):
+        """The engine's game that shares this one's header and first moves, or a new one; its tokens become these."""
+        common = lambda s: sum(accumulate((a == b for a, b in zip(s[0], tokens)), min))  # noqa: E731
+        best = max((s for s in self.sessions if s[1] == form), key=common, default=None)
+        if best is None or common(best) < HEADER:
+            best = [tokens, form, self.engine.net.game(form)]
+        else:
+            self.sessions.remove(best)
+            best[0] = tokens
+        self.sessions = [best, *self.sessions][: self.keep]
+        return best[2]
 
 
 def main(argv=None):
@@ -203,19 +153,17 @@ def main(argv=None):
     p.add_argument("--black-elo", type=int)
     p.add_argument("--tc", help='time control, e.g. "180+2"')
     p.add_argument("--clocks", help="each mover's seconds left after each move, comma-separated")
-    p.add_argument("--model", default=REPO, help="Hugging Face repo or export directory")
-    p.add_argument("--device")
-    p.add_argument("--bf16", action="store_true", help="BF16 weights on CPU (default int8)")
-    p.add_argument("--active-experts", type=int, help="routed experts per token (default 16)")
-    p.add_argument("--backend", choices=["rust", "fast", "torch"], help="CPU: rust (default; fast too) or torch")
-    p.add_argument("--threads", type=int, help="CPU threads")
+    p.add_argument("--search", type=int, default=0, help="positions to look at first (Allie 2.2S): 16 to 256")
+    p.add_argument("--model", default=REPO, help="Hugging Face repo or directory")
+    p.add_argument("--look", default="", help="another look.safetensors than the model's")
+    p.add_argument("--backend", choices=["rust", "torch"], default="rust")
+    p.add_argument("--threads", type=int, default=0, help="CPU threads")
     p.add_argument("--top", type=int, default=5)
     a = p.parse_args(argv)
     clocks = [float(c) if c else None for c in a.clocks.split(",")] if a.clocks else None
-    allie = Allie.from_pretrained(a.model, a.device, int8=False if a.bf16 else None, active_experts=a.active_experts,
-                                  backend=a.backend, threads=a.threads)  # fmt: skip
+    allie = Allie.from_pretrained(a.model, look=a.look, backend=a.backend, threads=a.threads)
     white, black = a.white_elo or a.elo, a.black_elo or a.elo
-    out = allie.analyze(a.moves, white, black, a.tc, clocks)
+    out = allie.analyze(a.moves, white, black, a.tc, clocks, a.search)
     board = chess.Board()
     for m in parse_moves(a.moves)[0]:
         board.push_uci(m)

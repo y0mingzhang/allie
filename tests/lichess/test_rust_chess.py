@@ -87,6 +87,17 @@ def test_random_corpus(native):
     assert positions > 50 * CORPUS
 
 
+def test_play():
+    """Any move at all, on boards that such moves lead to: what a lookahead may read."""
+    from allie.lichess.reference import play
+
+    rng, state = random.Random(0), START
+    for k in range(400):
+        every = [play(state, m) for m in range(1968)]
+        assert every == [fast.play_board(state, m) for m in range(1968)]
+        state = START if k % 40 == 39 else rng.choice([b for b, ok in every if ok or rng.random() < 0.01])
+
+
 def test_castling_each_side(native):
     for sans, rights in (
         ("e4 e5 Nf3 Nc6 Bc4 Bc5 O-O Nf6 Re1 O-O", [0, 12]),

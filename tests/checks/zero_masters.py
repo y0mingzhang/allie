@@ -147,7 +147,7 @@ def test_resume(arch):
     train(full, full_mgr, range(STEPS))
     init = build(arch)[0]
     moved = {p.label for p, q in zip(full.parameters(), init.parameters()) if not torch.equal(p, q)}
-    assert set(mm.MASTER_LABELS) <= moved, moved
+    assert set(mm.MASTER_LABELS) & {p.label for p in full.parameters()} <= moved, moved
     part, part_mgr = build(arch)
     train(part, part_mgr, range(4))
     shared, local = mm.cpu_copy(part.state_dict()), part_mgr.rank_state_dict()

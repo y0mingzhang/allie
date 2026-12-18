@@ -1,5 +1,5 @@
 """Measurements behind How Allie Works: the released Allie 2.1 (PyTorch reference) on September 2026 Lichess games,
-after all of its training data. Reads only the held-out September store.
+after all of its training data. Reads only the held-out September store. It runs at commit 53e4de8f, the last with Allie 2.1's bot.
 
 scan OUT.npz --games N     experts' firing counts against position features, two independent halves of the games
 lesion OUT.json --games N  the loss with one part of the model taken away at a time, paired on the same positions

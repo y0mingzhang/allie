@@ -1,508 +1,605 @@
-//! The matrix and vector kernels, generic over the SIMD variant: rows of W (int8, BF16 or FP32) against FP32
-//! activations with register tiles of partial sums, and the element-wise steps that round to BF16 where
-//! model.py does. Every output element is one thread's fixed-order reduction, so the results are
-//! deterministic: bit for bit those of the C++ kernels this engine replaced (tests/lichess/test_rust_fast.py).
+//! Matrix products and the elementwise steps, on one thread. Large matrices (the trunk's) are read as they lie in memory, rows of outputs
+//! (`Mat`); the squares' and moves' small ones are kept by columns of 16 outputs (`Pack`).
 
-#![allow(clippy::too_many_arguments, clippy::needless_range_loop, clippy::missing_safety_doc, clippy::excessive_precision)]
+#![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
-use crate::simd::{bf, rb, Simd};
+use crate::simd::{bf, In, Number, Weight, V, VL};
 
-/// A weight element: int8, BF16 (`u16`) or FP32.
-pub trait Weight: Copy + 'static {
-    unsafe fn ld<S: Simd>(p: *const Self) -> S::V;
-    fn f32(self) -> f32;
+/// Rows of numbers; int8 ones times a scale each.
+#[derive(Clone, Copy)]
+pub enum Rows {
+    I8(*const i8, *const f32),
+    Bf16(*const u16),
+    F32(*const f32),
 }
 
-impl Weight for i8 {
-    #[inline(always)]
-    unsafe fn ld<S: Simd>(p: *const i8) -> S::V {
-        S::ld_i8(p)
-    }
-    #[inline(always)]
-    fn f32(self) -> f32 {
-        self as f32
-    }
-}
-
-impl Weight for u16 {
-    #[inline(always)]
-    unsafe fn ld<S: Simd>(p: *const u16) -> S::V {
-        S::ld_bf16(p)
-    }
-    #[inline(always)]
-    fn f32(self) -> f32 {
-        bf(self)
-    }
-}
-
-impl Weight for f32 {
-    #[inline(always)]
-    unsafe fn ld<S: Simd>(p: *const f32) -> S::V {
-        S::ld(p)
-    }
-    #[inline(always)]
-    fn f32(self) -> f32 {
-        self
-    }
-}
-
-/// A matrix read in place: rows of `kind` (0 BF16, 1 int8, 2 FP32), int8 rows with BF16 scales.
+/// A matrix [rows, cols]. halves: of the mirrored trunk, its first half of rows reads the first `cols` inputs, the other the next.
 #[derive(Clone, Copy)]
 pub struct Mat {
-    pub w: *const u8,
-    pub s: *const u16,
-    pub kind: u8,
+    pub w: Rows,
+    pub rows: usize,
+    pub cols: usize,
+    pub halves: bool,
 }
 
 unsafe impl Send for Mat {}
 unsafe impl Sync for Mat {}
 
 impl Mat {
-    pub const NONE: Mat = Mat { w: std::ptr::null(), s: std::ptr::null(), kind: 0 };
-    pub fn is_null(&self) -> bool {
-        self.w.is_null()
+    /// The matrix that begins r rows further on.
+    pub unsafe fn from(&self, r: usize) -> Mat {
+        let n = r * self.cols;
+        let w = match self.w {
+            Rows::I8(p, s) => Rows::I8(p.add(n), s.add(r)),
+            Rows::Bf16(p) => Rows::Bf16(p.add(n)),
+            Rows::F32(p) => Rows::F32(p.add(n)),
+        };
+        Mat { w, ..*self }
+    }
+
+    /// Matrix e of a stack of them.
+    pub unsafe fn nth(&self, e: usize) -> Mat {
+        self.from(e * self.rows)
+    }
+
+    pub fn int8(&self) -> bool {
+        matches!(self.w, Rows::I8(..))
+    }
+
+    /// y[m * ldy + r - lo] = row r . x[m], r in lo..hi; x: of int8 rows `In::fixed`
+    pub unsafe fn mul(&self, lo: usize, hi: usize, x: &[In], y: *mut f32, ldy: usize) {
+        let half = self.rows / 2;
+        if self.halves && lo < half && hi > half {
+            self.mul(lo, half, x, y, ldy);
+            return self.mul(half, hi, x, y.add(half - lo), ldy);
+        }
+        if lo >= hi {
+            return;
+        }
+        let (side, k, n) = ((self.halves && lo >= half) as usize, self.cols, hi - lo);
+        let off = side * k;
+        match self.w {
+            Rows::I8(p, s) => {
+                dots(p.add(lo * k), k, n, x, off, y, ldy);
+                for (m, x) in x.iter().enumerate() {
+                    let y = y.add(m * ldy);
+                    (0..n).for_each(|r| *y.add(r) *= x.by[side] * *s.add(lo + r));
+                }
+            }
+            Rows::Bf16(p) => dots(p.add(lo * k), k, n, x, off, y, ldy),
+            Rows::F32(p) => dots(p.add(lo * k), k, n, x, off, y, ldy),
+        }
     }
 }
 
-/// `chunk_rows`: a chunk of an n-row matrix: about three chunks a thread, a multiple of 4, at most `most`
-#[inline(always)]
-pub fn chunk_rows(n: usize, nt: usize, most: usize) -> usize {
-    4.max(most.min(n / (3 * nt) / 4 * 4))
+/// Six tokens at a time, which stay in the L1 cache while the rows pass by.
+unsafe fn dots<W: Weight>(w: *const W, k: usize, n: usize, x: &[In], off: usize, y: *mut f32, ldy: usize) {
+    for (g, x) in x.chunks(6).enumerate() {
+        let y = y.add(6 * g * ldy);
+        match x.len() {
+            1 => (0..n).for_each(|r| *y.add(r) = dot(w.add(r * k), &x[0], off, k)),
+            2 => tiles::<W, 4, 2>(w, k, n, x, off, y, ldy),
+            3 => tiles::<W, 4, 3>(w, k, n, x, off, y, ldy),
+            4 => tiles::<W, 2, 4>(w, k, n, x, off, y, ldy),
+            5 => tiles::<W, 2, 5>(w, k, n, x, off, y, ldy),
+            _ => tiles::<W, 2, 6>(w, k, n, x, off, y, ldy),
+        }
+    }
 }
 
+/// One row . x[off..], n numbers
 #[inline(always)]
-pub fn split(n: usize, t: usize, nt: usize, align: usize) -> (usize, usize) {
-    let chunks = n.div_ceil(align);
-    (n.min(chunks * t / nt * align), n.min(chunks * (t + 1) / nt * align))
-}
-
-/// acc[m * R + i] = x[m] . r[i] over K: R rows of W against M tokens, R * M sums in registers
-#[inline(always)]
-unsafe fn block<S: Simd, W: Weight, const R: usize, const M: usize>(x: *const *const f32, r: &[*const W; R], k_: usize, acc: *mut f32) {
-    let vl = S::VL;
-    let mut a = [[S::zero(); R]; M];
+pub unsafe fn dot<W: Weight>(w: *const W, x: &In, off: usize, n: usize) -> f32 {
+    let mut a = [W::zero(); 8];
     let mut k = 0;
-    let kv = k_ - k_ % vl;
-    if M == 1 {
-        // two partial sums per row: 2R independent chains
-        let mut b = [S::zero(); R];
-        let x0p = *x;
-        while k + 2 * vl <= kv {
-            let x0 = S::ld(x0p.add(k));
-            let x1 = S::ld(x0p.add(k + vl));
-            for i in 0..R {
-                a[0][i] = S::fma(W::ld::<S>(r[i].add(k)), x0, a[0][i]);
-                b[i] = S::fma(W::ld::<S>(r[i].add(k + vl)), x1, b[i]);
-            }
-            k += 2 * vl;
+    while k < n {
+        for (u, a) in a.iter_mut().enumerate().take((n - k) / W::N) {
+            *a = W::acc(W::row(w.add(k + u * W::N)), W::x(x, off + k + u * W::N), *a);
         }
-        for i in 0..R {
-            a[0][i] = S::add(a[0][i], b[i]);
-        }
+        k += 8 * W::N;
     }
-    while k < kv {
-        let mut w = [S::zero(); R];
-        for i in 0..R {
-            w[i] = W::ld::<S>(r[i].add(k)); // each weight converted once for M tokens
-        }
+    W::sum(&a)
+}
+
+#[inline(always)]
+unsafe fn tiles<W: Weight, const R: usize, const M: usize>(w: *const W, k: usize, n: usize, x: &[In], off: usize, y: *mut f32, ldy: usize) {
+    let mut r = 0;
+    while r + R <= n {
+        tile::<W, R, M>(w.add(r * k), k, x, off, y.add(r), ldy);
+        r += R;
+    }
+    while r < n {
+        tile::<W, 1, M>(w.add(r * k), k, x, off, y.add(r), ldy);
+        r += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn tile<W: Weight, const R: usize, const M: usize>(w: *const W, n: usize, x: &[In], off: usize, y: *mut f32, ldy: usize) {
+    let x: [In; M] = std::array::from_fn(|m| x[m]);
+    let mut a = [[W::zero(); R]; M];
+    let mut k = 0;
+    while k < n {
+        let w: [W::R; R] = std::array::from_fn(|r| W::row(w.add(r * n + k)));
         for m in 0..M {
-            let xm = S::ld((*x.add(m)).add(k));
-            for i in 0..R {
-                a[m][i] = S::fma(w[i], xm, a[m][i]);
+            let x = W::x(&x[m], off + k);
+            for r in 0..R {
+                a[m][r] = W::acc(w[r], x, a[m][r]);
             }
         }
-        k += vl;
+        k += W::N;
     }
     for m in 0..M {
-        let xm = *x.add(m);
-        for i in 0..R {
-            let mut s = S::sum(a[m][i]);
-            for j in kv..k_ {
-                s = S::fmaf(*xm.add(j), (*r[i].add(j)).f32(), s);
-            }
-            *acc.add(m * R + i) = s;
+        for r in 0..R {
+            *y.add(m * ldy + r) = W::sum(&a[m][r..r + 1]);
         }
     }
 }
 
-/// rows [j, j + R) of w (the last row repeated past n) against tokens [m0, m1) in groups of MB
-#[inline(always)]
-unsafe fn rows<S: Simd, W: Weight, const R: usize>(x: *const *const f32, m0: usize, m1: usize, w: *const W, k: usize, j: usize, n: usize, out: *mut f32, ldo: usize) {
-    let mut r = [w; R];
-    for (i, ri) in r.iter_mut().enumerate() {
-        *ri = w.add((j + i).min(n - 1) * k);
-    }
-    let nr = R.min(n - j);
-    let mut acc = [0f32; 6 * 4];
-    let mut m = m0;
-    while m < m1 {
-        let mb = S::MB.min(m1 - m);
-        let xs = x.add(m);
-        let a = acc.as_mut_ptr();
-        match if R == 4 && m1 - m0 == 1 { 0 } else { mb } {
-            0 | 1 => block::<S, W, R, 1>(xs, &r, k, a),
-            2 => block::<S, W, R, 2>(xs, &r, k, a),
-            3 => block::<S, W, R, 3>(xs, &r, k, a),
-            4 => block::<S, W, R, 4>(xs, &r, k, a),
-            5 => block::<S, W, R, 5>(xs, &r, k, a),
-            _ => block::<S, W, R, 6>(xs, &r, k, a),
-        }
-        for a in 0..mb {
-            for i in 0..nr {
-                *out.add((m + a) * ldo + j + i) = acc[a * R + i];
-            }
-        }
-        m += S::MB;
-    }
+/// A small matrix [outs, ins], outs a multiple of 16: 16 rows after 16, each 16 by columns. BF16, read as fast as FP32 and half as large.
+pub struct Pack {
+    pub outs: usize,
+    pub ins: usize,
+    w: Vec<u16>,
 }
 
-/// one row against one token, eight sums along K
-#[inline(always)]
-unsafe fn row1<S: Simd, W: Weight>(x: *const f32, r: *const W, k_: usize) -> f32 {
-    let vl = S::VL;
-    let mut a = [S::zero(); 8];
-    let mut k = 0;
-    while k + 8 * vl <= k_ {
-        for u in 0..8 {
-            a[u] = S::fma(W::ld::<S>(r.add(k + u * vl)), S::ld(x.add(k + u * vl)), a[u]);
-        }
-        k += 8 * vl;
+impl Pack {
+    /// of: matrices of the same `ins`, one's rows after another's
+    pub fn new(ins: usize, of: &[&[u16]]) -> Pack {
+        let w: Vec<u16> = of.concat();
+        let outs = w.len() / ins;
+        assert!(outs.is_multiple_of(16) && w.len() == outs * ins);
+        let w = (0..w.len()).map(|i| w[(i / (16 * ins) * 16 + i % 16) * ins + i / 16 % ins]).collect();
+        Pack { outs, ins, w }
     }
-    while k + vl <= k_ {
-        a[0] = S::fma(W::ld::<S>(r.add(k)), S::ld(x.add(k)), a[0]);
-        k += vl;
-    }
-    for u in 1..8 {
-        a[0] = S::add(a[0], a[u]);
-    }
-    let mut s = S::sum(a[0]);
-    while k < k_ {
-        s = S::fmaf(*x.add(k), (*r.add(k)).f32(), s);
-        k += 1;
-    }
-    s
-}
 
-/// out[m * ldo + j] = x[m] . w[j] for rows j < n of w (row stride K), tokens m < M
-#[inline(always)]
-unsafe fn dots<S: Simd, W: Weight>(x: *const *const f32, m_: usize, w: *const W, k: usize, n: usize, out: *mut f32, ldo: usize) {
-    if m_ == 1 {
-        for j in 0..n {
-            *out.add(j) = row1::<S, W>(*x, w.add(j * k), k);
-        }
-        return;
-    }
-    let tile = if m_ <= 64 { m_ } else { 48 };
-    let mut m0 = 0;
-    while m0 < m_ {
-        let m1 = m_.min(m0 + tile);
-        let mut j = 0;
-        while j < n {
-            if S::RB == 4 {
-                rows::<S, W, 4>(x, m0, m1, w, k, j, n, out, ldo);
-            } else {
-                rows::<S, W, 2>(x, m0, m1, w, k, j, n, out, ldo);
+    /// y[m] = W x[m], or added to y[m]; rows of x and y are ldx and ldy apart
+    pub unsafe fn mul<const ADD: bool>(&self, x: *const f32, ldx: usize, n: usize, y: *mut f32, ldy: usize) {
+        let mut m = 0;
+        while m < n {
+            let (x, y) = (x.add(m * ldx), y.add(m * ldy));
+            match n - m {
+                1 => self.group::<ADD, 1>(x, ldx, y, ldy),
+                2 => self.group::<ADD, 2>(x, ldx, y, ldy),
+                3 => self.group::<ADD, 3>(x, ldx, y, ldy),
+                4 => self.group::<ADD, 4>(x, ldx, y, ldy),
+                5 => self.group::<ADD, 5>(x, ldx, y, ldy),
+                _ => self.group::<ADD, 6>(x, ldx, y, ldy),
             }
-            j += S::RB;
+            m += 6;
         }
-        m0 += tile;
     }
-}
 
-/// y[m * ldy + j] = (row r0 + j of A) . x[m], scaled, rounded to BF16 unless FP32 (FP32 rows)
-#[inline(always)]
-pub unsafe fn mm<S: Simd>(a: &Mat, k: usize, r0: usize, n: usize, x: *const *const f32, m_: usize, y: *mut f32, ldy: usize) {
-    if n == 0 || m_ == 0 {
-        return;
-    }
-    match a.kind {
-        1 => dots::<S, i8>(x, m_, (a.w as *const i8).add(r0 * k), k, n, y, ldy),
-        0 => dots::<S, u16>(x, m_, (a.w as *const u16).add(r0 * k), k, n, y, ldy),
-        _ => return dots::<S, f32>(x, m_, (a.w as *const f32).add(r0 * k), k, n, y, ldy),
-    }
-    let vl = S::VL;
-    for m in 0..m_ {
-        let ym = y.add(m * ldy);
-        let mut j = 0;
-        if !a.s.is_null() {
-            while j + vl <= n {
-                S::st(ym.add(j), S::rb(S::mul(S::ld(ym.add(j)), S::ld_bf16(a.s.add(r0 + j)))));
-                j += vl;
-            }
-            while j < n {
-                *ym.add(j) = rb(*ym.add(j) * bf(*a.s.add(r0 + j)));
-                j += 1;
-            }
-        } else {
-            while j + vl <= n {
-                S::st(ym.add(j), S::rb(S::ld(ym.add(j))));
-                j += vl;
-            }
-            while j < n {
-                *ym.add(j) = rb(*ym.add(j));
-                j += 1;
-            }
-        }
-    }
-}
-
-/// y[m * N + d] = x[m] @ W[:, d] for d in [d0, d1), W: K x N BF16 (the x @ W layout)
-#[inline(always)]
-pub unsafe fn kn<S: Simd>(x: *const f32, k_: usize, m_: usize, w: *const u16, n: usize, d0: usize, d1: usize, y: *mut f32) {
-    let vl = S::VL;
-    for m in 0..m_ {
-        let xm = x.add(m * k_);
-        let ym = y.add(m * n);
-        let mut d = d0;
-        while d + 2 * vl <= d1 {
-            let mut a = S::zero();
-            let mut b = S::zero();
-            for k in 0..k_ {
-                let xk = *xm.add(k);
-                if xk == 0.0 {
-                    continue;
+    #[inline(always)]
+    unsafe fn group<const ADD: bool, const M: usize>(&self, x: *const f32, ldx: usize, y: *mut f32, ldy: usize) {
+        for p in 0..self.outs / 16 {
+            let (w, y) = (self.w.as_ptr().add(p * 16 * self.ins), y.add(16 * p));
+            let mut a = [[V::zero(); 2]; M];
+            for k in 0..self.ins {
+                let (u, v) = (u16::ld(w.add(16 * k)), u16::ld(w.add(16 * k + 8)));
+                for (m, a) in a.iter_mut().enumerate() {
+                    let x = V::set(*x.add(m * ldx + k));
+                    *a = [u.fma(x, a[0]), v.fma(x, a[1])];
                 }
-                let s = S::set(xk);
-                let wp = w.add(k * n + d);
-                a = S::fma(S::ld_bf16(wp), s, a);
-                b = S::fma(S::ld_bf16(wp.add(vl)), s, b);
             }
-            S::st(ym.add(d), a);
-            S::st(ym.add(d + vl), b);
-            d += 2 * vl;
-        }
-        while d < d1 {
-            let mut a = 0f32;
-            for k in 0..k_ {
-                a = S::fmaf(*xm.add(k), bf(*w.add(k * n + d)), a);
+            for (m, a) in a.iter().enumerate() {
+                let y = y.add(m * ldy);
+                let was = if ADD { [f32::ld(y), f32::ld(y.add(8))] } else { [V::zero(); 2] };
+                (a[0] + was[0]).st(y);
+                (a[1] + was[1]).st(y.add(8));
             }
-            *ym.add(d) = a;
-            d += 1;
         }
     }
 }
 
+/// Sum over squares j of a set of sigmoid(a . b[j] / 4) m[j], a and b[j] of 16, m[j] of 32 numbers; b and m `ld` apart.
 #[inline(always)]
-pub unsafe fn dot<S: Simd>(a: *const f32, b: *const u16, n: usize) -> f32 {
-    let mut s = 0f32;
+pub unsafe fn pull(set: u64, a: *const f32, b: *const f32, m: *const f32, ld: usize, out: *mut f32) {
+    let (mut js, mut s, mut n, mut left) = ([0usize; 64], [0f32; 64], 0, set);
+    let (a0, a1) = (f32::ld(a), f32::ld(a.add(8)));
+    while left != 0 {
+        let j = left.trailing_zeros() as usize * ld;
+        left &= left - 1;
+        s[n] = (a0 * f32::ld(b.add(j))).fma(V::set(1.0), a1 * f32::ld(b.add(j + 8))).sum();
+        js[n] = j;
+        n += 1;
+    }
+    for i in (0..n).step_by(VL) {
+        let p = s.as_mut_ptr().add(i);
+        (f32::ld(p) * V::set(0.25)).sigmoid().st(p);
+    }
+    let mut y = [V::zero(); 4];
     for i in 0..n {
-        s = S::fmaf(*a.add(i), bf(*b.add(i)), s);
-    }
-    s
-}
-
-/// rms_norm, eps = FP32 epsilon, to BF16 (y may be x)
-#[inline(always)]
-pub unsafe fn norm<S: Simd>(x: *const f32, y: *mut f32, n: usize) {
-    let vl = S::VL;
-    let mut a = S::zero();
-    let mut i = 0;
-    while i + vl <= n {
-        a = S::fma(S::ld(x.add(i)), S::ld(x.add(i)), a);
-        i += vl;
-    }
-    let mut s = S::sum(a);
-    while i < n {
-        s = S::fmaf(*x.add(i), *x.add(i), s);
-        i += 1;
-    }
-    let r = 1.0 / (s / n as f32 + 1.192_092_895_507_812_5e-7).sqrt();
-    let vr = S::set(r);
-    i = 0;
-    while i + vl <= n {
-        S::st(y.add(i), S::rb(S::mul(S::ld(x.add(i)), vr)));
-        i += vl;
-    }
-    while i < n {
-        *y.add(i) = rb(*x.add(i) * r);
-        i += 1;
-    }
-}
-
-/// y = rb(a + rb(c * b))
-#[inline(always)]
-pub unsafe fn axpy_rb<S: Simd>(y: *mut f32, a: *const f32, c: f32, b: *const f32, n: usize) {
-    let vl = S::VL;
-    let mut i = 0;
-    while i + vl <= n {
-        S::st(y.add(i), S::rb(S::add(S::ld(a.add(i)), S::rb(S::mul(S::set(c), S::ld(b.add(i)))))));
-        i += vl;
-    }
-    while i < n {
-        *y.add(i) = rb(*a.add(i) + rb(c * *b.add(i)));
-        i += 1;
-    }
-}
-
-/// y = rb(y + b)
-#[inline(always)]
-pub unsafe fn add_rb<S: Simd>(y: *mut f32, b: *const f32, n: usize) {
-    let vl = S::VL;
-    let mut i = 0;
-    while i + vl <= n {
-        S::st(y.add(i), S::rb(S::add(S::ld(y.add(i)), S::ld(b.add(i)))));
-        i += vl;
-    }
-    while i < n {
-        *y.add(i) = rb(*y.add(i) + *b.add(i));
-        i += 1;
-    }
-}
-
-/// gelu, tanh approximation, to BF16. GCC fuses `vexp(..) + 1` into one FMA (`exp1`).
-#[inline(always)]
-pub unsafe fn gelu<S: Simd>(a: *mut f32, n: usize) {
-    let vl = S::VL;
-    let (c, k) = (0.797_884_560_802_865_4f32, 0.044_715f32);
-    let mut i = 0;
-    while i + vl <= n {
-        let x = S::ld(a.add(i));
-        let u = S::mul(S::set(c), S::fma(S::mul(S::set(k), S::mul(x, x)), x, x));
-        let z = S::mul(S::set(2.0), S::min(S::max(u, S::set(-9.0)), S::set(9.0)));
-        let t = S::sub(S::set(1.0), S::div(S::set(2.0), S::exp1(z)));
-        S::st(a.add(i), S::mul(S::mul(S::set(0.5), x), S::add(S::set(1.0), t)));
-        i += vl;
-    }
-    while i < n {
-        let v = *a.add(i);
-        *a.add(i) = 0.5 * v * (1.0 + (c * S::fmaf(k * v * v, v, v)).tanh());
-        i += 1;
-    }
-    for i in 0..n {
-        *a.add(i) = rb(*a.add(i));
-    }
-}
-
-/// y = rb(rb(silu(a)) * b)
-#[inline(always)]
-pub unsafe fn silu_mul<S: Simd>(a: *const f32, b: *const f32, y: *mut f32, n: usize) {
-    let vl = S::VL;
-    let mut t = [0f32; 16];
-    let mut i = 0;
-    while i + vl <= n {
-        let x = S::ld(a.add(i));
-        S::st(t.as_mut_ptr(), S::div(x, S::exp1(S::sub(S::zero(), x))));
-        for j in 0..vl {
-            *y.add(i + j) = rb(rb(t[j]) * *b.add(i + j));
+        let w = V::set(s[i]);
+        for (c, y) in y.iter_mut().enumerate() {
+            *y = f32::ld(m.add(js[i] + c * VL)).fma(w, *y);
         }
-        i += vl;
     }
+    for (c, y) in y.iter().enumerate() {
+        y.st(out.add(c * VL));
+    }
+}
+
+/// y = x / sqrt(mean x^2 + eps), n a multiple of 8 (y may be x)
+#[inline(always)]
+pub unsafe fn norm(x: *const f32, y: *mut f32, n: usize) {
+    let mut a = [V::zero(); 4];
+    let mut i = 0;
     while i < n {
-        let v = *a.add(i);
-        *y.add(i) = rb(rb(v / (1.0 + (-v).exp())) * *b.add(i));
-        i += 1;
+        for (u, a) in a.iter_mut().enumerate().take((n - i) / VL) {
+            let v = f32::ld(x.add(i + u * VL));
+            *a = v.fma(v, *a);
+        }
+        i += 4 * VL;
     }
+    let s = ((a[0] + a[1]) + (a[2] + a[3])).sum();
+    times(x, (s / n as f32 + f32::EPSILON).sqrt().recip(), y, n);
+}
+
+/// y = c x
+#[inline(always)]
+pub unsafe fn times(x: *const f32, c: f32, y: *mut f32, n: usize) {
+    let c = V::set(c);
+    let mut i = 0;
+    while i < n {
+        (f32::ld(x.add(i)) * c).st(y.add(i));
+        i += VL;
+    }
+}
+
+/// y += c x
+#[inline(always)]
+pub unsafe fn axpy<X: Number>(c: f32, x: *const X, y: *mut f32, n: usize) {
+    let v = V::set(c);
+    let mut i = 0;
+    while i + VL <= n {
+        v.fma(X::ld(x.add(i)), f32::ld(y.add(i))).st(y.add(i));
+        i += VL;
+    }
+    debug_assert!(i == n);
+}
+
+/// Layer norm without weights.
+pub unsafe fn layer_norm(x: *mut f32, n: usize) {
+    let v = std::slice::from_raw_parts_mut(x, n);
+    let mean = v.chunks_exact(VL).fold(V::zero(), |a, c| a + f32::ld(c.as_ptr())).sum() / n as f32;
+    let mut var = V::zero();
+    for c in v.chunks_exact(VL) {
+        let d = f32::ld(c.as_ptr()) - V::set(mean);
+        var = d.fma(d, var);
+    }
+    let r = (var.sum() / n as f32 + 1e-5).sqrt().recip();
+    v.iter_mut().for_each(|x| *x = (*x - mean) * r);
+}
+
+/// x = gelu(x) (1 + film)
+#[inline(always)]
+pub unsafe fn gelu_film(x: *mut f32, film: *const f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        (f32::ld(x.add(i)).gelu() * (V::set(1.0) + f32::ld(film.add(i)))).st(x.add(i));
+        i += VL;
+    }
+}
+
+/// n outputs of silu(a) b of the mirrored halves, which act on sums and differences: a, b, y hold the even half's and the odd half's.
+pub unsafe fn swiglu(a: [*const f32; 2], b: [*const f32; 2], y: [*mut f32; 2], n: usize) {
+    let half = V::set(0.5);
+    let mut i = 0;
+    while i < n {
+        let (a0, a1) = (f32::ld(a[0].add(i)), f32::ld(a[1].add(i)));
+        let (b0, b1) = (f32::ld(b[0].add(i)), f32::ld(b[1].add(i)));
+        let r = V::set(std::f32::consts::FRAC_1_SQRT_2);
+        let (u, v) = (((a0 + a1) * r).silu() * (b0 + b1), ((a0 - a1) * r).silu() * (b0 - b1));
+        ((u + v) * half).st(y[0].add(i));
+        ((u - v) * half).st(y[1].add(i));
+        i += VL;
+    }
+}
+
+/// 64 numbers, of which half of each pair of 32 turns by a place's angles.
+#[inline(always)]
+pub unsafe fn turn(u: *mut f32, cos: *const u16, sin: *const u16) {
+    for i in [0, 8] {
+        let (a, b, c, s) = (f32::ld(u.add(i)), f32::ld(u.add(i + 32)), u16::ld(cos.add(i)), u16::ld(sin.add(i)));
+        (a * c + b * s).st(u.add(i));
+        (b * c - a * s).st(u.add(i + 32));
+    }
+}
+
+/// One head's attention: y = softmax(by q . k) v over rows k, v [64, BF16] of the first `sees` and of `rest`. score: room for as many.
+pub unsafe fn attend(q: *const f32, k: *const u16, v: *const u16, sees: usize, rest: &[u32], by: f32, score: *mut f32, y: *mut f32) {
+    let n = sees + rest.len();
+    let row = |j: usize| 64 * if j < sees { j } else { *rest.get_unchecked(j - sees) as usize };
+    let q: [V; 8] = std::array::from_fn(|c| f32::ld(q.add(c * VL)));
+    for j in 0..n {
+        let k = k.add(row(j));
+        let mut s = q[0] * u16::ld(k);
+        for (c, q) in q.iter().enumerate().skip(1) {
+            s = q.fma(u16::ld(k.add(c * VL)), s);
+        }
+        *score.add(j) = s.sum() * by;
+    }
+    softmax(score, n);
+    let mut o = [V::zero(); 8];
+    for j in 0..n {
+        let (p, v) = (V::set(*score.add(j)), v.add(row(j)));
+        for (c, o) in o.iter_mut().enumerate() {
+            *o = p.fma(u16::ld(v.add(c * VL)), *o);
+        }
+    }
+    for (c, o) in o.iter().enumerate() {
+        o.st(y.add(c * VL));
+    }
+}
+
+/// In place; there must be room up to the next multiple of 8.
+pub unsafe fn softmax(x: *mut f32, n: usize) {
+    for i in n..n.next_multiple_of(VL) {
+        *x.add(i) = f32::NEG_INFINITY;
+    }
+    let mut top = V::set(f32::NEG_INFINITY);
+    for i in (0..n).step_by(VL) {
+        top = top.or(f32::ld(x.add(i)));
+    }
+    let (top, mut sum) = (V::set(top.max()), V::zero());
+    for i in (0..n).step_by(VL) {
+        let e = (f32::ld(x.add(i)) - top).exp();
+        e.st(x.add(i));
+        sum = sum + e;
+    }
+    times(x, sum.sum().recip(), x, n);
+}
+
+/// y -= c (y . v) / (v . v) v, then y *= by: 64 numbers, v the token's own value
+#[inline(always)]
+pub unsafe fn less_own(y: *mut f32, v: *const u16, c: f32, by: f32) {
+    let (mut yv, mut vv) = (V::zero(), V::zero());
+    for i in (0..64).step_by(VL) {
+        let v = u16::ld(v.add(i));
+        yv = v.fma(f32::ld(y.add(i)), yv);
+        vv = v.fma(v, vv);
+    }
+    axpy(-c * yv.sum() / vv.sum().max(1e-8), v, y, 64);
+    times(y, by, y, 64);
+}
+
+/// FP32 of n BF16 numbers
+pub fn widen(x: &[u16]) -> Vec<f32> {
+    x.iter().map(|&v| bf(v)).collect()
+}
+
+/// y = softmax(by q . k) v over some rows of k and v, n numbers each, ld apart. score: room for as many rows, and 7 more.
+#[inline(always)]
+pub unsafe fn mix(q: *const f32, k: *const f32, v: *const f32, ld: usize, n: usize, rows: impl Iterator<Item = usize> + Clone, by: f32, score: *mut f32, y: *mut f32) {
+    let mut m = 0;
+    for r in rows.clone() {
+        let mut a = V::zero();
+        for i in (0..n).step_by(VL) {
+            a = f32::ld(q.add(i)).fma(f32::ld(k.add(r * ld + i)), a);
+        }
+        *score.add(m) = a.sum() * by;
+        m += 1;
+    }
+    softmax(score, m);
+    std::ptr::write_bytes(y, 0, n);
+    for (j, r) in rows.enumerate() {
+        axpy(*score.add(j), v.add(r * ld), y, n);
+    }
+}
+
+/// x = gelu(x)
+#[inline(always)]
+pub unsafe fn gelu(x: *mut f32, n: usize) {
+    for i in (0..n).step_by(VL) {
+        f32::ld(x.add(i)).gelu().st(x.add(i));
+    }
+}
+
+/// x = gelu(x), not the tanh approximation
+#[inline(always)]
+pub unsafe fn gelu_exact(x: *mut f32, n: usize) {
+    for i in (0..n).step_by(VL) {
+        f32::ld(x.add(i)).gelu_exact().st(x.add(i));
+    }
+}
+
+/// log softmax
+pub fn log_softmax(z: &[f32]) -> Vec<f32> {
+    let mut x = z.to_vec();
+    x.resize(z.len().next_multiple_of(VL), f32::NEG_INFINITY);
+    let mut top = V::set(f32::NEG_INFINITY);
+    let mut sum = V::zero();
+    unsafe {
+        x.chunks_exact(VL).for_each(|c| top = top.or(f32::ld(c.as_ptr())));
+        let top = V::set(top.max());
+        x.chunks_exact(VL).for_each(|c| sum = sum + (f32::ld(c.as_ptr()) - top).exp());
+        let less = top + V::set(sum.sum().ln());
+        x.chunks_exact_mut(VL).for_each(|c| (f32::ld(c.as_ptr()) - less).st(c.as_mut_ptr()));
+    }
+    x.truncate(z.len());
+    x
+}
+
+/// Minus the sum of p log p, by logs, whose number is a multiple of 8.
+pub fn entropy(lp: &[f32]) -> f32 {
+    let sum = lp.chunks_exact(VL).fold(V::zero(), |s, c| unsafe {
+        let l = f32::ld(c.as_ptr());
+        l.exp().fma(l, s)
+    });
+    -sum.sum()
+}
+
+/// a . b, n a multiple of 8
+#[inline(always)]
+pub unsafe fn inner<A: Number>(a: *const A, b: *const f32, n: usize) -> f32 {
+    let mut s = V::zero();
+    for i in (0..n).step_by(VL) {
+        s = A::ld(a.add(i)).fma(f32::ld(b.add(i)), s);
+    }
+    s.sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::{tobf, Avx2, Scalar};
+    use std::time::Instant;
 
-    fn rng(seed: u64) -> impl FnMut() -> f32 {
-        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    fn rng(mut s: u64) -> impl FnMut() -> f32 {
         move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
         }
     }
 
-    /// mm (BF16 rows, int8 rows) against a naive f64 reference for every tile shape, all three variants
-    unsafe fn mm_vs_f64<S: Simd>() {
+    fn bf16(x: f32) -> u16 {
+        (x.to_bits() >> 16) as u16
+    }
+
+    fn near(got: &[f32], want: &[f64], by: f64) {
+        assert_eq!(got.len(), want.len());
+        got.iter().zip(want).for_each(|(g, w)| assert!((*g as f64 - w).abs() < by, "{g} and {w}"));
+    }
+
+    /// Every shape of tile, a share of the rows across both halves.
+    #[test]
+    fn matrices() {
+        let (mut r, rows, cols) = (rng(5), 20, 48);
+        let mut some = |n: usize| (0..n).map(|_| r()).collect::<Vec<f32>>();
+        let f = some(rows * cols);
+        let h: Vec<u16> = f.iter().map(|x| bf16(*x)).collect();
+        let (q, s): (Vec<i8>, Vec<f32>) = (f.iter().map(|x| (x * 127.0) as i8).collect(), some(rows).iter().map(|s| s / 100.0).collect());
+        let x = some(8 * 2 * cols);
+        let mut ints = vec![0i16; x.len()];
+        let own: [(Rows, &dyn Fn(usize, usize) -> f64); 3] = [
+            (Rows::F32(f.as_ptr()), &|r, k| f[r * cols + k] as f64),
+            (Rows::Bf16(h.as_ptr()), &|r, k| bf(h[r * cols + k]) as f64),
+            (Rows::I8(q.as_ptr(), s.as_ptr()), &|r, k| q[r * cols + k] as f64 * s[r] as f64),
+        ];
+        for (w, of) in own {
+            for (n, halves) in (1..=8).flat_map(|n| [(n, false), (n, true)]) {
+                let m = Mat { w, rows, cols, halves };
+                let xs: Vec<In> = (0..n).map(|m| unsafe { In::fixed(x.as_ptr().add(m * 2 * cols), cols, ints.as_mut_ptr().add(m * 2 * cols)) }).collect();
+                let (lo, hi) = (3, 17);
+                let mut y = vec![0.0; n * (hi - lo)];
+                unsafe { m.mul(lo, hi, &xs, y.as_mut_ptr(), hi - lo) };
+                let at = |m: usize, r: usize, k: usize| x[(2 * m + (halves && r >= rows / 2) as usize) * cols + k] as f64;
+                let want: Vec<f64> = (0..n).flat_map(|m| (lo..hi).map(move |r| (m, r))).map(|(m, r)| (0..cols).map(|k| of(r, k) * at(m, r, k)).sum()).collect();
+                near(&y, &want, 2e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn packs() {
+        let (mut r, ins) = (rng(6), 61);
+        let mut some = |n: usize| (0..n).map(|_| r()).collect::<Vec<f32>>();
+        let [a, b] = [16, 32].map(|outs| some(outs * ins).into_iter().map(bf16).collect::<Vec<_>>());
+        let (p, w) = (Pack::new(ins, &[&a, &b]), [&a[..], &b[..]].concat());
+        for n in 1..=8 {
+            let (x, y0) = (some(n * 64), some(n * 50));
+            let mut y = y0.clone();
+            unsafe { p.mul::<true>(x.as_ptr(), 64, n, y.as_mut_ptr(), 50) };
+            for m in 0..n {
+                let want: Vec<f64> = (0..48).map(|o| y0[m * 50 + o] as f64 + (0..ins).map(|k| bf(w[o * ins + k]) as f64 * x[m * 64 + k] as f64).sum::<f64>()).collect();
+                near(&y[m * 50..][..48], &want, 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn elementwise() {
         let mut r = rng(7);
-        for &(m, n, k) in &[(1usize, 5usize, 37usize), (2, 3, 64), (6, 7, 64), (7, 9, 80), (70, 4, 32)] {
-            let x: Vec<Vec<f32>> = (0..m).map(|_| (0..k).map(|_| rb(r())).collect()).collect();
-            let xp: Vec<*const f32> = x.iter().map(|v| v.as_ptr()).collect();
-            let wb: Vec<u16> = (0..n * k).map(|_| tobf(r())).collect();
-            let wi: Vec<i8> = (0..n * k).map(|_| (r() * 127.0) as i8).collect();
-            let sc: Vec<u16> = (0..n).map(|_| tobf(r().abs() / 100.0 + 1e-3)).collect();
-            let mut y = vec![0f32; m * n];
-            let naive_b = |i: usize, j: usize| x[i].iter().zip(&wb[j * k..]).map(|(a, b)| *a as f64 * bf(*b) as f64).sum::<f64>();
-            let naive_i = |i: usize, j: usize| x[i].iter().zip(&wi[j * k..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * bf(sc[j]) as f64;
-            let cases: [(Mat, &dyn Fn(usize, usize) -> f64); 2] = [
-                (Mat { w: wb.as_ptr() as *const u8, s: std::ptr::null(), kind: 0 }, &naive_b),
-                (Mat { w: wi.as_ptr() as *const u8, s: sc.as_ptr(), kind: 1 }, &naive_i),
-            ];
-            for (mat, naive) in cases {
-                mm::<S>(&mat, k, 0, n, xp.as_ptr(), m, y.as_mut_ptr(), n);
-                for i in 0..m {
-                    for j in 0..n {
-                        let (got, want) = (y[i * n + j] as f64, naive(i, j));
-                        assert!((got - want).abs() <= want.abs() * 0.01 + 1e-3, "{} m{m} n{n} k{k} [{i},{j}] {got} vs {want}", S::NAME);
-                        assert_eq!(rb(y[i * n + j]), y[i * n + j]); // rounded to BF16
-                    }
+        let mut some = |n: usize| (0..n).map(|_| 3.0 * r()).collect::<Vec<f32>>();
+        let f = |v: &[f32]| v.iter().map(|x| *x as f64).collect::<Vec<_>>();
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let x = some(40);
+        let (mut y, d) = (x.clone(), f(&x));
+        unsafe { norm(x.as_ptr(), y.as_mut_ptr(), 40) };
+        let rms = (d.iter().map(|x| x * x).sum::<f64>() / 40.0).sqrt();
+        near(&y, &d.iter().map(|x| x / rms).collect::<Vec<_>>(), 1e-5);
+        y.copy_from_slice(&x);
+        unsafe { layer_norm(y.as_mut_ptr(), 40) };
+        let mean = d.iter().sum::<f64>() / 40.0;
+        let sd = (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 40.0 + 1e-5).sqrt();
+        near(&y, &d.iter().map(|x| (x - mean) / sd).collect::<Vec<_>>(), 1e-5);
+
+        // a weighted sum over a set of squares
+        let m = some(64 * 96);
+        let (set, mut y) = (0x8000_0421_0010_0801u64, [0.0; 32]);
+        unsafe { pull(set, m.as_ptr().add(48), m.as_ptr().add(80), m.as_ptr(), 96, y.as_mut_ptr()) };
+        let mut want = [0.0; 32];
+        for j in (0..64).filter(|j| set >> j & 1 > 0) {
+            let a: f64 = (0..16).map(|c| m[48 + c] as f64 * m[j * 96 + 80 + c] as f64).sum();
+            (0..32).for_each(|c| want[c] += m[j * 96 + c] as f64 / (1.0 + (-a / 4.0).exp()));
+        }
+        near(&y, &want, 1e-4);
+
+        let v: [Vec<f32>; 4] = std::array::from_fn(|_| some(8));
+        let (mut e, mut o) = (vec![0.0; 8], vec![0.0; 8]);
+        unsafe { swiglu([v[0].as_ptr(), v[1].as_ptr()], [v[2].as_ptr(), v[3].as_ptr()], [e.as_mut_ptr(), o.as_mut_ptr()], 8) };
+        let (c, [a, b, p, q]) = (0.5f64.sqrt(), v.map(|v| f(&v)));
+        let y: Vec<[f64; 2]> = (0..8).map(|i| [1.0, -1.0].map(|s| silu(c * (a[i] + s * b[i])) * c * (p[i] + s * q[i]))).collect();
+        near(&e, &y.iter().map(|y| c * (y[0] + y[1])).collect::<Vec<_>>(), 1e-5);
+        near(&o, &y.iter().map(|y| c * (y[0] - y[1])).collect::<Vec<_>>(), 1e-5);
+    }
+
+    /// Rows of a game and of a line beside it, against a plain softmax.
+    #[test]
+    fn attention() {
+        let mut r = rng(8);
+        let mut some = |n: usize| (0..n).map(|_| r()).collect::<Vec<f32>>();
+        let (q, k, v) = (some(64), some(64 * 20).into_iter().map(bf16).collect::<Vec<_>>(), some(64 * 20).into_iter().map(bf16).collect::<Vec<_>>());
+        let (rest, mut score, mut y) = ([17u32, 11, 19], [0.0; 24], [0.0; 64]);
+        unsafe { attend(q.as_ptr(), k.as_ptr(), v.as_ptr(), 10, &rest, 0.1, score.as_mut_ptr(), y.as_mut_ptr()) };
+        let rows: Vec<usize> = (0..10).chain(rest.map(|r| r as usize)).collect();
+        let p: Vec<f64> = rows.iter().map(|r| (0..64).map(|c| q[c] as f64 * bf(k[r * 64 + c]) as f64).sum::<f64>() * 0.1).map(f64::exp).collect();
+        let sum: f64 = p.iter().sum();
+        let want: Vec<f64> = (0..64).map(|c| rows.iter().zip(&p).map(|(r, p)| p / sum * bf(v[r * 64 + c]) as f64).sum()).collect();
+        near(&y, &want, 1e-5);
+    }
+
+    fn rate(what: &str, macs: usize, mut f: impl FnMut()) {
+        (0..2000).for_each(|_| f());
+        let t = Instant::now();
+        (0..20000).for_each(|_| f());
+        let ns = t.elapsed().as_nanos() as f64 / 2e4;
+        println!("{what:40} {ns:8.0} ns {:6.1} a ns", macs as f64 / ns);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench() {
+        let mut r = rng(1);
+        let mut some = |n: usize| (0..n).map(|_| r()).collect::<Vec<f32>>();
+        let half = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
+        unsafe {
+            for (outs, ins) in [(96, 64), (64, 128), (64, 64)] {
+                let p = Pack::new(ins, &[&half(some(outs * ins))]);
+                let (x, mut y) = (some(6 * ins), vec![0.0; 6 * outs]);
+                rate(&format!("pack {outs} x {ins}, 6 rows"), 6 * outs * ins, || p.mul::<false>(x.as_ptr(), ins, 6, y.as_mut_ptr(), outs));
+            }
+            let (m, mut out) = (some(64 * 96), [0.0; 32]);
+            rate("pull, 6 of 64", 6 * 48, || pull(std::hint::black_box(0x8100_4010_0008_1000), m.as_ptr(), m.as_ptr().add(32), m.as_ptr(), 96, out.as_mut_ptr()));
+            let (film, mut u) = (some(64), some(64));
+            rate("gelu, film: 64", 64, || gelu_film(u.as_mut_ptr(), film.as_ptr(), 64));
+            let (x, mut y) = (some(1536), vec![0.0; 1536]);
+            rate("norm of 64", 64, || norm(x.as_ptr(), y.as_mut_ptr(), 64));
+            rate("norm of 1536", 1536, || norm(x.as_ptr(), y.as_mut_ptr(), 1536));
+            let w8 = crate::mem::Mem::<i8>::new(768 * 64, false);
+            some(768 * 64).iter().enumerate().for_each(|(i, x)| *w8.at(i) = (x * 127.0) as i8);
+            let (w16, s, x) = (half(some(768 * 64)), vec![0.01; 64], some(768 * 6));
+            let q = crate::mem::Mem::<i16>::new(768 * 6, false);
+            for rows in [Rows::I8(w8.at(0), s.as_ptr()), Rows::Bf16(w16.as_ptr())] {
+                let w = Mat { w: rows, rows: 64, cols: 768, halves: false };
+                for n in [1, 2, 4, 6] {
+                    let xs: Vec<In> = (0..n).map(|m| In::fixed(x.as_ptr().add(m * 768), 384, q.at(m * 768))).collect();
+                    rate(&format!("64 rows of 768, {n} tokens, int8 {}", w.int8()), 64 * 768 * n, || w.mul(0, 64, &xs, y.as_mut_ptr(), 64));
                 }
             }
+            rate("fixed, 768", 768, || {
+                std::hint::black_box(In::fixed(x.as_ptr(), 384, q.at(0)));
+            });
         }
-    }
-
-    unsafe fn elementwise<S: Simd>() {
-        let mut r = rng(3);
-        let n = 29;
-        let x: Vec<f32> = (0..n).map(|_| r() * 4.0).collect();
-        let mut y = vec![0f32; n];
-        norm::<S>(x.as_ptr(), y.as_mut_ptr(), n);
-        let ms = x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / n as f64;
-        for (a, b) in x.iter().zip(&y) {
-            assert!(((*a as f64 / (ms + 1.19e-7).sqrt()) - *b as f64).abs() < 0.02);
-        }
-        let mut g = x.clone();
-        gelu::<S>(g.as_mut_ptr(), n);
-        for (a, b) in x.iter().zip(&g) {
-            let t = 0.5 * a * (1.0 + (0.797_884_6 * (a + 0.044_715 * a * a * a)).tanh());
-            assert!((t - b).abs() < 0.02 + t.abs() * 0.01, "gelu({a}) {b} vs {t}");
-        }
-        let mut s = vec![0f32; n];
-        silu_mul::<S>(x.as_ptr(), x.as_ptr(), s.as_mut_ptr(), n);
-        for (a, b) in x.iter().zip(&s) {
-            let t = a / (1.0 + (-a).exp()) * a;
-            assert!((t - b).abs() < 0.02 + t.abs() * 0.01, "silu({a}) {b} vs {t}");
-        }
-        let w: Vec<u16> = (0..n * 20).map(|_| tobf(r())).collect();
-        let mut o = vec![0f32; 20];
-        kn::<S>(x.as_ptr(), n, 1, w.as_ptr(), 20, 0, 20, o.as_mut_ptr());
-        for d in 0..20 {
-            let want: f64 = (0..n).map(|k| x[k] as f64 * bf(w[k * 20 + d]) as f64).sum();
-            assert!((o[d] as f64 - want).abs() < 1e-4, "kn[{d}] {} vs {want}", o[d]);
-        }
-    }
-
-    #[test]
-    fn scalar() {
-        unsafe {
-            mm_vs_f64::<Scalar>();
-            elementwise::<Scalar>();
-        }
-    }
-
-    #[test]
-    fn avx2() {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            unsafe {
-                mm_vs_f64::<Avx2>();
-                elementwise::<Avx2>();
-            }
-        }
-    }
-
-    #[test]
-    fn avx512() {
-        if is_x86_feature_detected!("avx512f") {
-            unsafe {
-                mm_vs_f64::<crate::simd::Avx512>();
-                elementwise::<crate::simd::Avx512>();
-            }
-        }
-    }
-
-    #[test]
-    fn chunking() {
-        assert_eq!(chunk_rows(1536, 3, 64), 64);
-        assert_eq!(chunk_rows(1536, 16, 128), 32);
-        assert_eq!(chunk_rows(64, 3, 64), 4);
-        assert_eq!(split(64, 0, 3, 16), (0, 16));
-        assert_eq!(split(64, 2, 3, 16), (32, 64));
     }
 }

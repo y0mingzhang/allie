@@ -4,7 +4,7 @@ games, model construction, losses and the training manager's per-rank state."""
 import copy
 import math
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +23,7 @@ from torch.nn.attention.flex_attention import (
 from allie.model import arch as model_arch
 from allie.model import attention as attn_kernels
 from allie.model import board as board_cnn
+from allie.model import lookup, looks, memory, mirrored, movehead, moves, squarehead, squarenet, times
 from allie.model import shard as expert_shard
 from allie.model import nanogpt as core
 from allie.train.runtime import prime_source_key
@@ -43,10 +44,21 @@ MASTER_LABELS = (
     "moe_up",
     "mlp_shared",
     "mlp_shared_up",
+    "moe_latent",
+    "move_read",
+    "move_square",
+    "move_share",
+    "muon_attn",
+    "muon_loop_read",
+    "muon_loop_write",
+    "muon_loop_film",
+    "muon_move_read",
+    "muon_move_film",
 )
 flex_kernel = torch.compile(flex_attention, dynamic=False)
 # make_context's default backend; --attn-kernel: "triton" (model.attention)
 ATTENTION = "flex"
+HEADER_FOLD = BOARD_GRAPH = False  # make_context's, from the last model's arch
 
 
 @dataclass
@@ -75,6 +87,86 @@ class Context:
     long_mask: object
     backend: str
     board: torch.Tensor = None  # (T, 68) board states
+    moved: torch.Tensor = None  # board_graph: board_cnn.last_moves
+    # header_fold: the rows' flat position of each trunk position, its header features and whether it counts (not a
+    # filler); for scoring, each row position's trunk position
+    fold: torch.Tensor = None
+    header: torch.Tensor = None
+    heads: tuple = None  # instead of header: model.lookup.place's
+    real: torch.Tensor = None
+    unfold: torch.Tensor = None
+
+
+def tensors(x):
+    """The tensors in lists, tuples and Contexts."""
+    x = list(vars(x).values()) if isinstance(x, Context) else x
+    if isinstance(x, torch.Tensor):
+        return [x]
+    return [t for v in x for t in tensors(v)] if isinstance(x, (list, tuple)) else []
+
+
+def kept(rows, skip=(0, 0, 0.0, 0.0)):
+    """The positions that predict a move (header_fold): from a game's 11th token, its header's last, to its last move
+    but one. skip (plies, more, fraction, thin): that fraction of the games start plies to plies + more plies late and
+    lose each position with probability thin."""
+    move = (rows >= MOVE_START) & (rows < MOVE_END)
+    last = move[:, -1] | ((rows[:, -11] == BOS) & (rows[:, -1] != BOS))
+    keep = np.concatenate((move[:, 1:], last[:, None]), 1)
+    plies, more, frac, thin = skip
+    if any(skip[:2]) or thin:
+        pos = np.arange(rows.shape[1])
+        start = np.maximum.accumulate(np.where(rows == BOS, pos, 0), 1)
+        rng = np.random.default_rng(int(rows.sum()))
+        u = np.take_along_axis(rng.random(rows.shape) / frac, start, 1)
+        keep &= pos - start - 10 >= np.where(u < 1, plies + np.floor(u * (more + 1)), 0)
+        if thin:
+            keep &= (u >= 1) | (rng.random(rows.shape) >= thin)
+    return keep
+
+
+def fold_size(rows, skip, part=0.0):
+    """Trunk positions for batches like these rows, in whole 1024s: this part of the tokens or (0) theirs on the fullest
+    rank and 1% more."""
+    if part:
+        return int(part * rows.size) // 1024 * 1024
+    n = torch.tensor(int(kept(rows, skip).sum()), device="cuda")
+    dist.all_reduce(n, op=dist.ReduceOp.MAX)
+    return min(math.ceil(n.item() * 1.01 / 1024) * 1024, rows.size)
+
+
+def fold(rows, size, skip=(0, 0, 0.0, 0.0)):
+    """header_fold of token rows on the host: (flat positions kept, filled to size with the first ones again, or cut;
+    how many are real; which start a game; their header features, as flat indices into (size, HEADER))."""
+    flat, at = rows.reshape(-1), np.flatnonzero(kept(rows, skip))
+    n, at = min(len(at), size), np.resize(at, size)
+    bos = np.maximum.accumulate(np.where(flat == BOS, np.arange(flat.size), 0))[at]
+    first = np.diff(bos, prepend=-1) != 0
+    first[n:][:1] = True
+    g = np.flatnonzero(first)
+    bos = bos[g]
+    ids = flat[bos[:, None] + np.arange(1, 11)]  # base time, increment, the ratings' digits
+    clock = np.where(ids[:, :2] < MOVE_START, ids[:, :2] - 10, 368 + np.arange(2))
+    cols = np.concatenate((clock, 370 + 10 * np.arange(8) + ids[:, 2:]), 1)
+    return at, n, first, (g[:, None] * model_arch.HEADER + cols).ravel()
+
+
+def host_context(rows, size=None, skip=(0, 0, 0.0, 0.0)):
+    """What make_context computes of numpy token rows on the host: the board states and header_fold's arrays."""
+    out = dict(states=board_cnn.encode(rows).reshape(-1, 68))
+    if HEADER_FOLD:
+        at, n, first, ones = fold(rows, size or rows.size, skip)
+        out |= dict(at=at, real=np.arange(len(at)) < n, first=first)
+        if lookup.FUSED and size:
+            g, most = len(ones) // 10, len(at) // 16
+            assert g <= most
+            slot = np.full(len(at), most)
+            slot[first] = np.arange(g)
+            cols = np.resize(ones.reshape(-1, 10), (most, 10)) % model_arch.HEADER
+            real = (np.arange(most) < g).astype(np.float32)
+            out["heads"] = np.resize(np.flatnonzero(first), most), cols, real, slot
+        else:
+            out["ones"] = ones
+    return out
 
 
 def game_blocks(docs, size=128):
@@ -91,24 +183,56 @@ def game_blocks(docs, size=128):
     return (some & ~full).to(torch.int8)[None, None], full.to(torch.int8)[None, None]
 
 
-def make_context(inputs, short_window, long_window, backend=None, host=None, board=True, span=None):
+def make_context(
+    inputs,
+    short_window,
+    long_window,
+    backend=None,
+    host=None,
+    board=True,
+    span=None,
+    size=None,
+    skip=(0, 0, 0.0, 0.0),
+    ready=None,
+):
     """Inputs are complete original rows (or shorter rows for correctness tests); host is the
     same rows as a numpy array, if at hand, so the board states encode without a device sync.
     board=False skips them (attention-only tests on synthetic rows). span: the longest game a row
-    can hold (default: the row)."""
+    can hold (default: the row). size, skip: header_fold's trunk positions (default: the rows') and kept's skip.
+    ready: the rows' host_context, if at hand, as pinned tensors."""
     backend = backend or ATTENTION
     assert inputs.ndim == 2 and backend in ("flex", "dense", "triton")
     flat = inputs.flatten()
     starts = flat == BOS
     starts[:: inputs.size(1)] = True
+    before, folded = ~starts, {}
+
+    def put(x):  # no device sync
+        x = torch.from_numpy(x) if isinstance(x, np.ndarray) else x
+        return (x.pin_memory() if flat.is_cuda and not x.is_pinned() else x).to(flat.device, non_blocking=True)
+
+    if ready is None and (board or HEADER_FOLD):
+        ready = host_context(inputs.cpu().numpy() if host is None else host, size, skip)
+    if HEADER_FOLD:
+        starts, at = put(ready["first"]), put(ready["at"])
+        folded = dict(fold=at, real=put(ready["real"]))
+        if "heads" in ready:
+            folded["heads"] = tuple(put(v) for v in ready["heads"])
+        else:
+            folded["header"] = torch.zeros(len(at), model_arch.HEADER, dtype=torch.bfloat16, device=flat.device)
+            folded["header"].view(-1).index_fill_(0, put(ready["ones"]), 1)
+        if size is None:
+            n = int(ready["real"].sum())
+            folded["unfold"] = torch.zeros_like(flat).index_copy_(0, at[:n], torch.arange(n, device=flat.device))
     docs = starts.to(torch.int32).cumsum(0)
     same = ~starts
-    length = flat.numel()
+    length = starts.numel()
+    most = min(inputs.size(1), span or inputs.size(1))
     blocks = []
 
     def make(window):
         if backend == "triton":
-            return attn_kernels.bounds(starts, inputs.size(1), window)
+            return attn_kernels.bounds(starts, most, window)
         if backend == "dense":
             q = torch.arange(length, device=flat.device)[:, None]
             k = torch.arange(length, device=flat.device)[None, :]
@@ -124,7 +248,7 @@ def make_context(inputs, short_window, long_window, backend=None, host=None, boa
             )
 
         # no game exceeds span tokens, so no allowed pair exceeds the window: blocks from game bounds
-        if window >= min(inputs.size(1), span or inputs.size(1)) - 1:
+        if window >= most - 1:
             if not blocks:
                 blocks.extend(game_blocks(docs))
             return _create_sparse_block_from_block_mask(tuple(blocks), allowed, (length, length), 128, 128)
@@ -140,14 +264,18 @@ def make_context(inputs, short_window, long_window, backend=None, host=None, boa
         )
 
     short = make(short_window)
-    long = short if short_window == long_window else make(long_window)
+    same_bounds = backend == "triton" and min(short_window, long_window) >= most - 1
+    long = short if same_bounds or short_window == long_window else make(long_window)
     states = None
     if board:
-        states = torch.from_numpy(board_cnn.encode(inputs.cpu().numpy() if host is None else host))
-        if flat.is_cuda:
-            states = states.pin_memory()
-        states = states.to(flat.device, non_blocking=True).flatten(0, 1)
-    return Context(docs, same, short_window, long_window, short, long, backend, states)
+        states = put(ready["states"])
+        if BOARD_GRAPH:
+            folded["moved"] = board_cnn.last_moves(states, before)
+        if HEADER_FOLD:
+            states = states[at]
+            if BOARD_GRAPH:
+                folded["moved"] = folded["moved"][at]
+    return Context(docs, same, short_window, long_window, short, long, backend, states, **folded)
 
 
 def attention(q, k, v, context, window, scale, gate=None):
@@ -163,17 +291,19 @@ def attention(q, k, v, context, window, scale, gate=None):
     return y.transpose(1, 2)
 
 
-def attention_qkv(qkv, context, window, scale, cos, sin, gate, ve, vgate):
-    """attention() of the raw projection qkv, with the model's q/k norm and rotary, value
-    embeddings and output gate inside the Triton kernels (attn_kernels.attention_qkv)."""
+def attention_qkv(
+    qkv, context, window, scale, cos, sin, gate=None, ve=None, vgate=None, v=None, a=None, by=(None,) * 3
+):
+    """attention() of the raw projection qkv (of q and k alone if v is given), with the model's q/k norm and
+    rotary, value embeddings, xsa (a) and output gate inside the Triton kernels (attn_kernels.attention_qkv)."""
     assert context.backend == "triton"
     mask = context.short_mask if window == context.short_window else context.long_mask
-    return attn_kernels.attention_qkv(qkv, cos, sin, *mask, scale, gate, ve, vgate)
+    return attn_kernels.attention_qkv(qkv, cos, sin, *mask, scale, gate, ve, vgate, v=v, a=a, by=by)
 
 
 def configure(cfg, device):
     assert dist.is_initialized(), "Upstream optimizer needs a process group even for one GPU"
-    assert cfg.layers >= 8 and cfg.width % cfg.head_dim == 0 and cfg.head_dim % 4 == 0
+    assert cfg.layers >= 6 and cfg.width % cfg.head_dim == 0 and cfg.head_dim % 4 == 0
     assert cfg.width >= 16 and cfg.scheduled_steps > 0
     assert dist.get_world_size() in (1, 2, 4, 8)
     assert cfg.ckpt in ("none", "eager")
@@ -184,18 +314,26 @@ def configure(cfg, device):
     core.CKPT = cfg.ckpt
     core.CKPT_LAYERS = math.ceil(cfg.ckpt_frac * cfg.layers)
     core.DEFER = cfg.ckpt == "eager"
+    global HEADER_FOLD, BOARD_GRAPH
+    arch = model_arch.resolve(cfg.arch)
+    HEADER_FOLD, BOARD_GRAPH = arch["header_fold"], arch["board_graph"] > 0
+    mirrored.ON = arch["mirrored"]
 
 
 def build(cfg, shard):
     """The seeded FP32 init on the host, every rank the same; shard: this rank keeps its experts' slice."""
+    arch = model_arch.resolve(cfg.arch)
     model = core.GPT(
         VOCAB,
         cfg.layers,
-        cfg.width // cfg.head_dim,
+        model_arch.attn_heads(cfg.arch, cfg.width, cfg.head_dim),
         cfg.head_dim,
         cfg.width,
         cfg.max_tokens,
         moe=moe_layers(cfg),
+        mlp_hidden=model_arch.swiglu_hidden(cfg.width, arch["mlp_mult"]),
+        attn=model_arch.attn_blocks(cfg.arch, cfg.layers),
+        header=model_arch.HEADER * arch["header_fold"],
     )
     if shard:
         expert_shard.shard([m for m in model.modules() if isinstance(m, core.MoE)])
@@ -204,11 +342,21 @@ def build(cfg, shard):
 
 def moe_layers(cfg):
     """Per block: its MoE constructor arguments (model_arch.moe_dims), None for a dense MLP."""
-    dense = model_arch.resolve(cfg.arch)["moe_dense_first"]
+    a = model_arch.resolve(cfg.arch)
+    dense, every = a["moe_dense_first"], a["moe_every"]
     assert dense <= cfg.layers, "moe_dense_first exceeds the layers"
     if not model_arch.moe_dims(cfg.width, cfg.arch):
         return [None] * cfg.layers
-    return [None] * dense + [model_arch.moe_dims(cfg.width, cfg.arch, j) for j in range(cfg.layers - dense)]
+    at = range(dense, cfg.layers, every)
+    return [model_arch.moe_dims(cfg.width, cfg.arch, at.index(i)) if i in at else None for i in range(cfg.layers)]
+
+
+def grown(cfg, live):
+    """The config with the FLOPs of a model that runs only these blocks (None: all)."""
+    if live is None:
+        return cfg
+    dense = sum(moe_layers(cfg)[i] is None for i in live)
+    return replace(cfg, layers=len(live), arch=cfg.arch | dict(moe_dense_first=dense))
 
 
 def create_model(cfg, device="cuda"):
@@ -230,13 +378,73 @@ def create_model(cfg, device="cuda"):
     for i, block in enumerate(model.blocks):
         for p in block.parameters():
             p.block = i
-    model.use_feats = cfg.feats
+    model.use_feats, model.dates = cfg.feats, arch["dates"]
+    assert not model.dates or cfg.feats == 3
     model.feat_embed.weight.lr_mul = cfg.input_lr_mul
-    model.board = board_cnn.build(cfg.width).to(device)
+    if arch["header_fold"]:
+        model.header_embed.weight.lr_mul = cfg.input_lr_mul
+    model.board = board_cnn.build(cfg.width, arch).to(device)
+    if arch["board_pov"]:
+        model.mirror = torch.from_numpy(board_cnn.mirror()).to(device)
+    if arch["board_turn"]:
+        model.turn_men = arch["board_turn_men"]
+        model.turn = torch.from_numpy(board_cnn.mirror(files=True)).to(device)
+    model.skips, model.moves_in = arch["skips"], arch["moves_in"]
     if arch["xsa"]:  # zero init, no RNG draw
-        model.xsa_alphas = torch.nn.Parameter(torch.zeros(cfg.layers, cfg.width // cfg.head_dim, device=device))
+        heads = model_arch.attn_heads(cfg.arch, cfg.width, cfg.head_dim)
+        model.xsa_alphas = torch.nn.Parameter(torch.zeros(cfg.layers, heads, device=device))
         a = model.xsa_alphas
         a.label, a.lr_mul, a.wd_mul, a.fp32_state = "xsa", 5.0, 0.0, True  # lr as x0_lambdas
+    zeros = []  # zero init, Adam in FP32, no decay
+    if arch["canon"]:
+        model.canon = torch.nn.Parameter(torch.zeros(cfg.width, cfg.layers, 2, arch["canon"], device=device))
+        zeros.append((model.canon, arch["canon_lr"]))
+    if arch["logit_gain"]:
+        model.logit_gain = torch.nn.Parameter(torch.zeros(cfg.width, device=device))
+        zeros.append((model.logit_gain, 0.01))
+    for w, lr in zeros:
+        w.label, w.lr_mul, w.wd_mul, w.fp32_state = "canon", lr, 0.0, True
+    if arch["move_head"]:
+        squeeze, pov = arch["board_dims"][2], arch["board_pov"]
+        carry = arch["net_carry"]
+        if arch["move_net"]:
+            later = carry and len(arch["net_loops"]) > 0
+            head = squarenet.NetHead(cfg.width, *arch["move_head"], squeeze, arch["move_net"], later)
+        elif arch["move_squares"]:
+            head = squarehead.SquareHead(cfg.width, *arch["move_head"], squeeze, arch["move_squares"])
+        else:
+            head = movehead.MoveHead(cfg.width, *arch["move_head"], squeeze, pov, arch["move_share"])
+        model.move_head, model.carry = head.to(device), carry
+        loops = arch["net_loops"]
+        assert all(0 <= i < cfg.layers for i, _ in loops) and len({n for _, n in loops}) < 2, "net_loops"
+        for k, (i, n) in enumerate(loops):
+            loop = squarenet.NetLoop(cfg.width, arch["net_planes"], squeeze, n, carry and k > 0, arch["net_past"], arch["net_keys"], arch["net_taps"])
+            loop.save = arch["net_save"]
+            model.loops[str(i)] = loop.to(device)
+        model.sight = len(arch["net_edges"]) > 0
+        if model.sight:
+            nets, kinds = [*model.loops.values(), head], torch.tensor(arch["net_edges"], device=device)
+            for net, edges in zip(nets, kinds.split([len(net.edges) for net in nets])):
+                net.edges = edges
+        if arch["net_looks"]:
+            nets = {str(i): looks.Look(cfg.width, arch["net_looks"]) for i, _ in loops}
+            model.looks = torch.nn.ModuleDict(nets).to(device)
+        if arch["net_time"]:
+            model.times = torch.nn.ModuleDict({str(i): times.Time() for i, _ in loops}).to(device)
+        if arch["moves"]:
+            model.moves = moves.Moves(cfg.width, [i for i, _ in loops], **arch["moves"]).to(device)
+        model.of = moves.table().to(device)
+    if arch["ve_x0"]:
+        hdim = model_arch.attn_heads(cfg.arch, cfg.width, cfg.head_dim) * cfg.head_dim
+        zero = lambda: torch.nn.Parameter(torch.zeros(hdim, cfg.width, device=device))
+        model.ve_x0 = torch.nn.ParameterList(zero() for _ in model.value_embeds)
+        for w in model.ve_x0:
+            w.label = "muon_ve"
+    if arch["memory"]:
+        model.memory = memory.Memory(cfg.width, *arch["memory"]).to(device)
+    if arch["mirrored"]:
+        assert cfg.width % 128 == 0, "mirrored: widths of whole 128s"
+        mirrored.tie(model)
     # Follow upstream: BF16 embeddings/gates/head; the board stays FP32
     for m in model.modules():
         if isinstance(m, (torch.nn.Embedding, torch.nn.Linear)):
@@ -271,6 +479,24 @@ def ratings(rows):
     return np.where((pos - starts - 11) % 2 == 0, digits(3), digits(7))[:, 1:]
 
 
+def pick(values, y):
+    """values[i, y[i]]. Compiled, a masked sum, which fuses: the gather's backward is a sort if deterministic."""
+    if torch.compiler.is_compiling():
+        return torch.where(torch.arange(values.size(1), device=y.device) == y[:, None], values, 0).sum(1)
+    return values.gather(1, y[:, None])[:, 0]
+
+
+def mover_moves(model, tokens, context):
+    """Target tokens in the coordinates of the model's training logits (arch board_pov: the side to move's)."""
+    if model.mirror is None:
+        return tokens
+    tokens = torch.where(context.board[:, 64].view_as(tokens) == 0, model.mirror[tokens], tokens)
+    if model.turn is None:
+        return tokens
+    t = board_cnn.turned(board_cnn.mover(context.board)[0], model.turn_men)
+    return torch.where(t.view_as(tokens), model.turn[tokens], tokens)
+
+
 def move_losses(logits, inputs, targets, context, weights=None, mask=None):
     """Summed primary and auxiliary (multi-token) move NLL, with no cross-game auxiliary targets:
     (objective sum, primary sum, primary count). Sums, as upstream: the trainer scales by world / 8
@@ -282,7 +508,7 @@ def move_losses(logits, inputs, targets, context, weights=None, mask=None):
     if mask is not None:
         valid = valid & mask.flatten()
     logz = values.logsumexp(-1)
-    selected = values.gather(1, (y - MOVE_START).clamp(0, MOVE_END - MOVE_START - 1)[:, None])[:, 0]
+    selected = pick(values, (y - MOVE_START).clamp(0, MOVE_END - MOVE_START - 1))
     nll = logz - selected
     primary = (nll * valid).sum()
     objective = primary if weights is None else primary * weights[0]
@@ -291,9 +517,7 @@ def move_losses(logits, inputs, targets, context, weights=None, mask=None):
         for offset in range(1, weights.numel()):
             aux_y = y[offset:]
             aux_valid = valid[:-offset] & valid[offset:] & (context.documents[:-offset] == target_docs[offset:])
-            aux_selected = values[:-offset].gather(
-                1, (aux_y - MOVE_START).clamp(0, MOVE_END - MOVE_START - 1)[:, None]
-            )[:, 0]
+            aux_selected = pick(values[:-offset], (aux_y - MOVE_START).clamp(0, MOVE_END - MOVE_START - 1))
             objective = objective + weights[offset] * ((logz[:-offset] - aux_selected) * aux_valid).sum()
     return objective, primary, valid.sum()
 
@@ -304,7 +528,7 @@ def aux_losses(logits, time, wdl, mask):
     for y, lo, k in ((time, TIME_START, 63), (wdl, WDL_START, 3)):
         ok = (y >= 0) & mask
         v = z[:, lo : lo + k].float()
-        nll = v.logsumexp(-1) - v.gather(1, y.clamp(min=0)[:, None])[:, 0]
+        nll = v.logsumexp(-1) - pick(v, y.clamp(min=0))
         out += [(nll * ok).sum(), ok.sum()]
     return out
 

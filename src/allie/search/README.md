@@ -28,8 +28,7 @@ build at another directory holding `chess.hpp`. Builds are cached by content und
 
 `MoEOracle` serves a mixture-of-experts training checkpoint such as Allie 2.1's on one CUDA GPU, built by the
 checkpoint's own training code (a checkpoint from before the package layout takes `source=`, its run's frozen
-source). The released Hugging Face weights run search through the Lichess bot instead (`play.search`, see
-[allie.lichess](../lichess/README.md)).
+source). Allie 2.2's own lookahead is another search (`allie.testtime`, and the Lichess bot in [allie.lichess](../lichess/README.md)).
 
 ```python
 import json
@@ -39,7 +38,7 @@ import numpy as np
 from allie.search import Search
 from allie.search.moe_oracle import MoEOracle
 
-calibration = json.loads(files("allie.lichess").joinpath("calibration-allie-2.0.json").read_text())
+calibration = json.loads(files("allie.search").joinpath("calibration-allie-2.0.json").read_text())
 engine = Search(MoEOracle("path/to/model.pt"), threads=8, calibration=calibration)
 # start position, 120+1 seconds, White 1800, Black 1900
 prefix = [2348, 198, 11, 1, 8, 0, 0, 1, 9, 0, 0]
@@ -93,7 +92,7 @@ rating router (`adaptive`), the output policy per budget (`budget_policies`: per
 position features, a temperature) and the policies of fixed 64 and 1000 simulations and of the projection
 (`old_parameters`). They were fitted on a dense model. `Search(oracle, calibration=...)` takes another fit of the
 same form: Allie 2.0's, refit on held-out games, is
-[`allie/lichess/calibration-allie-2.0.json`](../lichess/calibration-allie-2.0.json). Allie 2.1's `strongest` mode uses that file unchanged; its own fit, behind the numbers in
+[`calibration-allie-2.0.json`](calibration-allie-2.0.json). Allie 2.1's `strongest` mode uses that file unchanged; its own fit, behind the numbers in
 [DETAILS](../../../docs/DETAILS.md#search), isn't shipped. The default file makes both models worse at every budget. `analysis/search-bench/fit.py` refits it for a model.
 
 ## Capacity
@@ -113,8 +112,8 @@ tree node's prediction matches a fresh prefill of its path to a mean KL of 6e-4.
 
 ## KL search
 
-`kl.py` is the KL-regularized search (piKL) of the bot's calibrated mode: each side plays its policy tilted by
-its values, `pi ~ p exp(beta Q)`, and the trees grow best-first by reach. The bot runs its Rust port
+`kl.py` is the KL-regularized search (piKL) of Allie 2.1's calibrated mode: each side plays its policy tilted by
+its values, `pi ~ p exp(beta Q)`, and the trees grow best-first by reach. The bot of [commit 53e4de8f](https://github.com/y0mingzhang/allie/tree/53e4de8f) runs its Rust port
 (`allie_fast.KL`) with `allie.lichess.calibration`'s settings: bit for bit this code where numpy's exp and log are
 the C library's, within 1e-12 where they are not (numpy's own AVX-512 functions).
 

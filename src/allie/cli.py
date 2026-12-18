@@ -20,7 +20,10 @@ ENV = dict(
     NCCL_IB_DISABLE="1",
     NCCL_P2P_DISABLE="1",
     PYTHONUNBUFFERED="1",
+    TORCH_NCCL_HIGH_PRIORITY="1",
 )
+# what the trainer records of its validation rows
+ROWS = dict(repo="yimingzhang/lichess_tokens_v2", revision="20a899ddf344ccaea74e273509a60e5a511125f8")
 
 
 def flags(config_path):
@@ -55,14 +58,17 @@ def torchrun(nproc, target, args, env):
 
 def train():
     p = argparse.ArgumentParser(description="Train from a config file; resumes the run's last checkpoint.")
-    p.add_argument("config", help="e.g. configs/allie-2.1.json")
+    p.add_argument("config", help="e.g. configs/allie-2.2.json")
     p.add_argument("--name", help="run name (default: the config's)")
     p.add_argument("--nproc", type=int, default=8, help="GPUs on this node")
     a, extra = p.parse_known_args()
     config = Path(a.config).resolve()
     name = a.name or json.loads(config.read_text())["name"]
     args = ["--name", name, *flags(config), *extra]
-    last = paths.ROOT / "results/pretrain" / name / "last.pt"
+    last, rows = (paths.ROOT / "results" / f for f in (f"pretrain/{name}/last.pt", "original-data.json"))
+    if not rows.exists():
+        rows.parent.mkdir(exist_ok=True)
+        rows.write_text(json.dumps(ROWS) + "\n")
     if last.exists() and not any(x == "--resume" or x.startswith("--resume=") for x in extra):
         args += ["--resume", last]
     # the config's mix table, unless the environment names another recipe directory
@@ -75,7 +81,7 @@ def evaluate():
     p.add_argument(
         "--checkpoint",
         required=True,
-        help="a run's last.pt (or another checkpoint pointer)",
+        help="a run's last.pt, or the directory of a published model.pt",
     )
     p.add_argument("--split", choices=["strat", "original_val"], default="strat")
     p.add_argument("--batch", type=int, default=16)

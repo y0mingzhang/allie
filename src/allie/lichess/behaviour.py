@@ -1,16 +1,16 @@
 """When the bot thinks, resigns and agrees to draws, calibrated on held-out human games.
 
-analysis/lichess/human.py fits behaviour.json on half of the main evaluation's July 2026 games
+analysis/lichess/human.py fits behaviour.json, which belongs to one model, on half of 15,006 rated games of June and August 2026
 (every clock known) and checks it on the other half:
 - resignation: a per-position hazard for each player, on its turn (instead of moving) or right
   after its own move, logistic in the model's win / draw / loss probabilities for that player,
   the ply, its rating, the format and its clock; never below the P(loss) under which humans
-  almost never resign (the 5th percentile of their resignations), nor before ply 20 (6% of human
-  resignations come earlier, at a median P(loss) of 0.74: opening blunders that could be played on;
+  almost never resign (the 5th percentile of their resignations), nor before ply 20 (5% of human
+  resignations come earlier, at a median P(loss) of 0.78: opening blunders that could be played on;
   live, the bot resigned at move 3);
 - draws: a hazard of the same form for ending a game by agreement on one's turn (the data show
   agreements, not offers, so this is a heuristic policy), and the expected score up to which
-  humans agree, from ply 30 (83% of human agreements come later; live, a bot that accepted any
+  humans agree, from ply 30 (79% of human agreements come later; live, a bot that accepted any
   offer in a level opening was offered draws at move 3);
 - think time: a soft guard from human time use, under a hard cap that keeps a reserve.
 """
@@ -26,6 +26,13 @@ PARAMETERS = json.loads(PATH.read_text()) if PATH.exists() else {}  # empty only
 # allie.search's formats: bullet, blitz, rapid, classical
 FORMATS = dict(ultraBullet=0, bullet=0, blitz=1, rapid=2, classical=3, correspondence=3)
 KEYS = ("resign", "draw", "guard")
+CENTRES = np.r_[np.arange(16), 16 * np.exp(np.arange(47) / 7.06)]  # seconds, of the think-time head's 63 bins
+
+
+def speed(base, inc):
+    """Lichess's name for a time control, by the seconds of 40 moves."""
+    names = ("ultraBullet", "bullet", "blitz", "rapid", "classical")
+    return names[sum(base + 40 * inc >= limit for limit in (29, 179, 479, 1499))]
 
 
 def check():

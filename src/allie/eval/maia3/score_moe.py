@@ -46,7 +46,7 @@ def main():
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
-    dist.init_process_group("nccl")
+    dist.init_process_group("nccl", store=dist.HashStore(), rank=0, world_size=1)
     cfg = Config(**state["config"])
     model = create_model(cfg)
     assert not any(getattr(model, k, False) for k in ("use_clock", "use_elo"))
@@ -142,6 +142,7 @@ def main():
     )
     info = dict(
         checkpoint=str(checkpoint),
+        weights=str(model_path),
         checkpoint_sha256=pointer_sha,
         model_sha256=model_sha,
         parameters=sum(p.numel() for p in model.parameters()),

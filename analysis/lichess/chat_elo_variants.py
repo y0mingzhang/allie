@@ -113,10 +113,16 @@ VARIANTS = {v.name: v for v in [
 
 # an opening remark that claims nothing, instead of none
 OPENING_PLAIN = {
-    "opening": "the opening: just its name and at most a few plain words, as a player would type it (\"ah, the french\"); "
+    "opening": 'the opening: just its name and at most a few plain words, as a player would type it ("ah, the french"); '
     "nothing about how well you know it, studying or theory; no moves, squares, pieces or material"
 }
-C2O = replace(C2Q, name="C2O", off=frozenset({"compliment"}), kinds=OPENING_PLAIN, edits=tuple(x for x in C2Q.edits if x is not NO_OPENING))
+C2O = replace(
+    C2Q,
+    name="C2O",
+    off=frozenset({"compliment"}),
+    kinds=OPENING_PLAIN,
+    edits=tuple(x for x in C2Q.edits if x is not NO_OPENING),
+)
 
 # the same rules in half the words
 COMPACT = """\
@@ -192,7 +198,7 @@ NO_ASK = (
 )
 DISPUTE = (
     "directly asked how strong you are; never bring it up yourself, and don't argue about it.\n",
-    'directly asked how strong you are; never bring it up yourself, and don\'t argue about it. If they question a number: "i '
+    "directly asked how strong you are; never bring it up yourself, and don't argue about it. If they question a number: \"i "
     'match whoever i play, so it changes each game."\n',
 )
 C4 = replace(C2Q, name="C4", edits=(*C2Q.edits, NO_GENDER, NO_ASK, DISPUTE))

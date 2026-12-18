@@ -15,7 +15,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from allie.eval.score import training_code
-from allie.lichess.model import xsa
+from allie.model import arch as model_arch
 from allie.search.board import (
     advance_boards,
     advance_clocks,
@@ -25,6 +25,13 @@ from allie.search.board import (
 )
 
 CONTEXT = 1025
+
+
+def xsa(y, v, a):
+    """Exclusive self-attention: y [T, heads, hd] less a [heads] times its projection on the
+    token's own value v."""
+    dot = (y * v).sum(-1, keepdim=True)
+    return y - a[:, None] * (dot / v.square().sum(-1, keepdim=True).clamp_min(1e-8)) * v
 
 
 def network(state, source=None):
@@ -39,6 +46,8 @@ def load_model(checkpoint, source=None):
     if "directory" in state:
         checkpoint = checkpoint.parent / state["directory"] / "model.pt"
         state = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
+    if source is None:
+        model_arch.assert_served(state["config"]["arch"])
     mm = network(state, source)
     torch.backends.cuda.matmul.allow_tf32 = True  # as in training
 

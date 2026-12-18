@@ -9,8 +9,7 @@ original_val  move / >= 2400 / >= 2600 CE over every original validation row
 
 The model is rebuilt from this package, whose hashed files (train.provenance) must be the checkpoint's:
 score a study's checkpoints with its frozen package. Checkpoints from before the package layout load from
-their run's frozen flat source (--source), or from this package where it is known to score them as that
-source does (EQUIVALENT). The final test splits are not exposed.
+their run's frozen flat source (--source). The final test splits are not exposed.
 """
 
 import argparse
@@ -26,19 +25,10 @@ import torch
 import torch.distributed as dist
 
 from allie import paths
-from allie.data.pin import digest, sha
+from allie.data.pin import sha
 from allie.train.provenance import source_hashes
 
 REVISION = "20a899ddf344ccaea74e273509a60e5a511125f8"
-# pre-package checkpoints this package scores as their frozen source does (main evaluation and MoE search
-# bitwise on the same GPU; the Maia-3 benchmark scorer is not repeat-deterministic): digest of the recorded
-# source_sha256 -> (name, digest of the tested package's source_hashes(), which any edit to a hashed file moves)
-EQUIVALENT = {
-    "3efce06d87e5e5fb22e2d6e79bbc52ab7386b5a3af9923a4eafcbbc42995b944": (
-        "Allie 2.0",
-        "79511c439e02d78465ac9cc75734eccf38e33534fca2d0e0978811354fcae419",
-    ),
-}
 
 
 def read_hashed(path):
@@ -55,20 +45,14 @@ def tokens(model, x):
 
 def training_code(state, source=None):
     """(packed, network, trainer): the modules that trained a checkpoint. Without source, this package's,
-    whose hashed files must be the checkpoint's (or an EQUIVALENT pre-package checkpoint's); with source, a
-    checkpoint from before the package layout, loaded from its run's frozen flat source, checked file by file."""
+    whose hashed files must be the checkpoint's; with source, a checkpoint from before the package layout,
+    loaded from its run's frozen flat source, checked file by file."""
     recorded = state["source_sha256"]
     if source is None:
-        if all("/" not in name for name in recorded):
-            name, tested = EQUIVALENT.get(digest(recorded), (None, None))
-            assert name, "a pre-package checkpoint: pass its run's frozen source (--source)"
-            assert digest(source_hashes()) == tested, (
-                f"{name} was checked against another version of this package: pass its frozen source (--source)"
-            )
-        else:
-            assert recorded == source_hashes(), (
-                "this package is not the code the checkpoint was trained with: run its study's frozen package"
-            )
+        assert recorded == source_hashes(), (
+            "this package is not the code the checkpoint was trained with: check out the commit that is, or pass "
+            "the frozen source of a run from before the package (--source)"
+        )
         from allie.data import packed
         from allie.model import network
         from allie.train import trainer
@@ -100,10 +84,14 @@ def main():
     a = p.parse_args()
     print(json.dumps(dict(phase="load_checkpoint", split=a.split)), flush=True)
     checkpoint = Path(a.checkpoint).resolve()
-    pointer, pointer_sha = read_hashed(checkpoint)
-    assert pointer["format"] == "allie-modded-medium-1"
-    run = checkpoint.parent
-    state, model_sha = read_hashed(run / pointer["directory"] / "model.pt")
+    if checkpoint.is_dir():  # a published one, no pointer
+        run, model_path, pointer_sha = checkpoint, checkpoint / "model.pt", None
+    else:
+        pointer, pointer_sha = read_hashed(checkpoint)
+        assert pointer["format"] == "allie-modded-medium-1"
+        run = checkpoint.parent
+        model_path = run / pointer["directory"] / "model.pt"
+    state, model_sha = read_hashed(model_path)
     assert "inference" in state, "Checkpoint needs saved inference schedule/buffers"
     packed, network, trainer = training_code(state, a.source)
     Packed, ratings = packed.Packed, trainer.ratings

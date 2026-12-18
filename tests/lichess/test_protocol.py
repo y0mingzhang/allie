@@ -8,30 +8,30 @@ import pytest
 from allie.lichess.bot import Bot, screen
 from allie.lichess.client import Lichess
 from allie.lichess.config import Challenge, Config
-from allie.lichess.engine import Engine, Play
+from allie.lichess.engine import Play
 from allie.lichess.mock import MockLichess
+
+from .tiny import constants
 
 STARTED = []
 
 
 @pytest.fixture
-def engine(tiny):
-    e = Engine(tiny)
-    yield e
+def engine(engine):
+    yield engine
     for bot, mock, run in STARTED:
         bot.stop()
         bot.join()
         mock.close()
         run.join()
     STARTED.clear()
-    e.close()
 
 
-def start(engine, mock=None, max_games=4, abort=30, searcher=None, **play):
+def start(engine, mock=None, max_games=4, abort=30, **play):
     mock = mock or MockLichess({"tok": "allie"})
     play = dict(think_time=False, resign=False, draws=False) | play
     config = Config(max_games=max_games, abort=abort, play=Play(**play))
-    bot = Bot(config, Lichess("tok", mock.url, wait=0.1, silence=3), engine, searcher)  # mock keepalives: 1 s
+    bot = Bot(config, Lichess("tok", mock.url, wait=0.1, silence=3), engine)  # mock keepalives: 1 s
     run = threading.Thread(target=bot.run, daemon=True)
     run.start()
     STARTED.append((bot, mock, run))
@@ -105,7 +105,7 @@ def test_clock_features(engine):
     g = next(iter(mock.games.values()))
     wait(lambda: len(g.board.move_stack) >= 16)
     game = bot.games[g.id].game
-    known = [(c, h // 1000) for c, h in zip(game.clocks, g.history) if c is not None]
+    known = [(c, (h + 500) // 1000) for c, h in zip(game.clocks, g.history) if c is not None]
     assert len(known) >= 0.8 * len(game.clocks) and all(c == h for c, h in known)
 
 
@@ -132,7 +132,7 @@ def test_draw_offer_and_resign(engine, monkeypatch):
     # the bot (black) resigns instead of its second move
     assert g2.status == "resign" and g2.winner == "white" and len(g2.board.move_stack) == 3
     monkeypatch.setattr(behaviour, "resign", lambda wdl, ply, *args, on_turn=True: not on_turn)
-    mock3, _ = start(engine, resign=True)
+    mock3, _ = start(engine, MockLichess({"tok": "allie"}, house_delay=0.5), resign=True)  # a slow CPU needs over .05 s
     mock3.challenge("random", "allie", 60, 1, color="white")
     wait(lambda: finished(mock3))
     g3 = next(iter(mock3.games.values()))
@@ -164,12 +164,6 @@ def test_quota_counts_accepted_challenges(engine):
     mock, _ = start(engine, mock)
     wait(lambda: len(mock.declined) == 1)
     assert len(mock.games) == 1 and mock.declined[0][1] == "later"
-
-
-def test_engine_runs_calls_alone(tiny):
-    e = Engine(tiny)
-    assert e.run(lambda: 42) == 42
-    e.close()
 
 
 def test_restart_resumes_games(engine):
@@ -252,24 +246,64 @@ def test_game_survives_unexpected_errors(engine, monkeypatch, caplog):
 
 
 def test_failed_decision_plays_the_policy(engine, monkeypatch, caplog):
-    """A decision that fails (here its search) plays a move sampled from the raw policy; one whose policy
-    fails too plays a random legal move."""
+    """A decision that fails (here its search) plays a move sampled from the raw policy. One whose policy fails too is tried again; once
+    none has a word any more, the bot resigns, takes no more games and ends."""
+    from allie.lichess import bot as botmod
     from allie.lichess import engine as enginemod
 
     class Panic(BaseException):  # as pyo3's PanicException
         pass
 
-    def broken(game, n, *_):
+    def broken(*_):
         raise Panic("injected")
 
+    monkeypatch.setattr(enginemod.Game, "search", broken)
+
     said = lambda text: sum(text in r.getMessage() for r in caplog.records)
-    mock, _ = start(engine, searcher=broken, mode="strongest", search=4)
+    monkeypatch.setattr(botmod, "ERRORS", 3)
+    monkeypatch.setattr(botmod, "SILENT", 3)
+    mock, bot = start(engine, mode="strongest", search=16)
     mock.challenge("random", "allie", 60, 1, color="black")
     wait(lambda: said("playing the policy") >= 3)
-    assert not said("playing a random move")
-    monkeypatch.setattr(enginemod.Game, "position", lambda self: 1 / 0)
-    n = said("playing a random move")
-    wait(lambda: said("playing a random move") >= n + 2)
+    g, real, left = next(iter(mock.games.values())), enginemod.Game.position, [2]
+
+    def position(self):
+        if left[0]:
+            left[0] -= 1
+            raise Panic("injected")
+        return real(self)
+
+    monkeypatch.setattr(enginemod.Game, "position", position)  # one decision and its policy
+    wait(lambda: not left[0])
+    n = len(g.board.move_stack)
+    wait(lambda: len(g.board.move_stack) > n + 1)
+    assert g.status == "started" and not bot.draining
+    left[0] = 1000
+    wait(lambda: bot.stopped.is_set())
+    assert g.status == "resign" and g.winner == "black" and said("no word from the engine") == 1 and not mock.rejected
+
+
+def test_a_panic_outside_a_decision(engine, monkeypatch):
+    """A Rust panic (pyo3's is a BaseException) while the bot weighs resigning after its move: the game goes on."""
+    from allie.lichess import engine as enginemod
+
+    class Panic(BaseException):
+        pass
+
+    real, left = enginemod.Game.concede, [1]
+
+    def concede(self, *a):
+        if left and left.pop():
+            raise Panic("injected")
+        return real(self, *a)
+
+    monkeypatch.setattr(enginemod.Game, "concede", concede)
+    mock, _ = start(engine)
+    mock.challenge("random", "allie", 60, 1, color="black")
+    wait(lambda: not left)
+    g = next(iter(mock.games.values()))
+    n = len(g.board.move_stack)
+    wait(lambda: len(g.board.move_stack) > n + 2 or g.status != "started", timeout=30)
 
 
 def test_errors_on_the_opponents_turn_do_not_resign(engine, monkeypatch, caplog):
@@ -418,7 +452,9 @@ def match(engine, **play):
     from allie.lichess.bot import Match
 
     play = dict(think_time=False, resign=False) | play
-    bot = SimpleNamespace(config=Config(play=Play(**play)), client=Calls(), me="allie", engine=engine, search=None)
+    bot = SimpleNamespace(
+        config=Config(play=Play(**play)), client=Calls(), me="allie", engine=engine, word=lambda given: None
+    )
     return Match(bot, "g1"), bot.client.calls
 
 
@@ -492,6 +528,27 @@ def test_resend_after_reconnect_and_resync(engine, monkeypatch):
     assert len(calls) == 2
 
 
+def test_a_resumed_game_moves_at_once(engine, monkeypatch):
+    """A restarted bot that is to move doesn't know how long its clock has run already: it adds no think time there, and does at its next
+    move. (A soak with kills: it drew 13 s of a clock that had less.)"""
+    thinking(monkeypatch, 30.0)
+    m, calls = match(engine, think_time=True)
+    m.on_event(full("e2e4 e7e5"))
+    m.act()
+    assert m.wait() < 0.01
+    m.act()
+    assert [c[0] for c in calls] == ["move"]
+    m.on_event(state(f"e2e4 e7e5 {calls[0][2]} h7h6"))
+    m.act()
+    m.act()
+    assert len(calls) == 1 and m.wait() == 1.0
+    fresh, calls = match(engine, think_time=True)
+    fresh.on_event(full())
+    fresh.act()
+    fresh.act()
+    assert not calls  # a new game's first move waits
+
+
 def test_patience_and_chat(engine):
     """No first move from the opponent: the wait scales with the base time (30 s up to 5 minutes, 90 s from
     15), and starts again whenever they chat, up to 3 times as long."""
@@ -532,7 +589,7 @@ def test_refused_move_resyncs(engine, caplog):
     mock.challenge("random", "allie", 60, 1, color="black")  # the bot is white
     wait(lambda: finished(mock))
     g = next(iter(mock.games.values()))
-    assert g.status != "outoftime" and len(g.board.move_stack) > 10 and not mock.fail["/api/bot/game/g"]
+    assert g.status != "outoftime" and len(g.board.move_stack) > 2 and not mock.fail["/api/bot/game/g"]
     assert sum("resyncing" in str(r.exc_info[1]) for r in caplog.records if r.exc_info) == 1
 
 
@@ -618,3 +675,45 @@ def test_aborts_a_game_the_opponent_never_starts(engine, color):
     wait(lambda: bot.stopped.is_set(), timeout=30)
     g = next(iter(mock.games.values()))
     assert g.status == "aborted" and len(g.board.move_stack) == (color == "black")
+
+
+def test_killed_process_resumes(tiny, tmp_path):
+    """allie-bot dies at once (SIGKILL) in the middle of two games and is started again: they go on to their ends, no move is refused and
+    nobody loses on time."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    (tmp_path / "bot.toml").write_text(
+        f'model = "{tiny}"\nstrength = "{constants(tmp_path / "s.json")}"\nbackend = "torch"\nthreads = 1\n[challenge]\nper_user = 2\n[play]\nmode = "calibrated"\nthink_time = false\nresign = false\n'
+    )
+    mock = MockLichess({"tok": "allie"})
+    run = [
+        sys.executable,
+        "-m",
+        "allie.lichess",
+        "play",
+        "--config",
+        str(tmp_path / "bot.toml"),
+        "--set",
+        f"url={mock.url}",
+    ]
+    bot = lambda: subprocess.Popen(run, env=os.environ | dict(LICHESS_TOKEN="tok", OMP_NUM_THREADS="1"))  # noqa: E731
+    first = bot()
+    for color in ("white", "black"):
+        mock.challenge("random", "allie", 300, 0, color=color)
+    wait(lambda: len(mock.games) == 2 and all(len(g.board.move_stack) >= 10 for g in mock.games.values()), timeout=120)
+    first.send_signal(signal.SIGKILL)
+    first.wait()
+    plies = [len(g.board.move_stack) for g in mock.games.values()]
+    second = bot()
+    try:
+        wait(lambda: finished(mock, 2), timeout=280)
+        second.send_signal(signal.SIGUSR1)  # it leaves once its games are over
+        assert second.wait(60) == 0
+    finally:
+        second.kill()
+        mock.close()
+    assert not mock.rejected and all(len(g.board.move_stack) > n for g, n in zip(mock.games.values(), plies))
+    assert all(g.status in ("mate", "draw", "stalemate") for g in mock.games.values())

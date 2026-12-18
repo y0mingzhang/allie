@@ -1,402 +1,277 @@
-//! The vector type the kernels compute with, three ways: AVX-512, AVX2 + FMA and scalar. Every kernel is
-//! generic over `Simd` and compiled once per variant; the Engine picks one at construction. The variants
-//! reproduce the GCC builds of the C++ kernels this engine replaced bit for bit, including what GCC made of
-//! their source: `fma`/`fnmadd` where it contracted a multiply into an add (`exp`'s range reduction, `exp1`'s
-//! final step, and the scalar `fmaf` sites), plain operations elsewhere.
-
-#![allow(clippy::too_many_arguments, clippy::needless_range_loop, clippy::missing_safety_doc, clippy::excessive_precision)]
+//! Eight FP32 numbers (AVX2, FMA). The crate is compiled for x86-64-v3 (.cargo/config.toml), so all of this inlines anywhere.
 
 use std::arch::x86_64::*;
+use std::ops::{Add, Div, Mul, Sub};
 
-/// `f32(bf16)`: the BF16 bits widened.
+#[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+compile_error!("build with rustflags -C target-cpu=x86-64-v3 (rust/allie-fast/.cargo/config.toml)");
+
+pub const VL: usize = 8;
+
+/// FP32 of BF16 bits
 #[inline(always)]
 pub fn bf(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
 }
 
-/// `tobf`: round to nearest even, NaN kept quiet.
 #[inline(always)]
-pub fn tobf(f: f32) -> u16 {
-    let u = f.to_bits();
-    if (u & 0x7fff_ffff) > 0x7f80_0000 {
-        return (u >> 16 | 0x40) as u16;
-    }
-    (u.wrapping_add(0x7fff + (u >> 16 & 1)) >> 16) as u16
-}
-
-/// `rb`: round to BF16.
-#[inline(always)]
-pub fn rb(f: f32) -> f32 {
-    bf(tobf(f))
-}
-
-/// `sigm`.
-#[inline(always)]
-pub fn sigm(x: f32) -> f32 {
+pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-pub trait Simd: Copy + Send + Sync + 'static {
-    const VL: usize;
-    const MB: usize;
-    const RB: usize;
-    const NAME: &'static str;
-    type V: Copy;
-    unsafe fn zero() -> Self::V;
-    unsafe fn set(a: f32) -> Self::V;
-    unsafe fn ld(p: *const f32) -> Self::V;
-    unsafe fn ld_i8(p: *const i8) -> Self::V;
-    unsafe fn ld_bf16(p: *const u16) -> Self::V;
-    unsafe fn st(p: *mut f32, a: Self::V);
-    unsafe fn add(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn sub(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn mul(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn div(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn max(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn min(a: Self::V, b: Self::V) -> Self::V;
-    /// a * b + c
-    unsafe fn fma(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
-    /// c - a * b, one rounding (what GCC makes of `vsub(c, vmul(a, b))`)
-    unsafe fn fnmadd(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
-    unsafe fn sum(a: Self::V) -> f32;
-    unsafe fn floor(a: Self::V) -> Self::V;
-    unsafe fn pow2(n: Self::V) -> Self::V;
-    unsafe fn rb(a: Self::V) -> Self::V;
-    unsafe fn exp(a: Self::V) -> Self::V;
-    /// exp(a) + 1 as GCC fuses it (gelu, silu_mul): fma(y, 2^n, 1)
-    unsafe fn exp1(a: Self::V) -> Self::V;
-    /// a * b + c in scalar code: fused where GCC contracts it (the FMA builds)
-    fn fmaf(a: f32, b: f32, c: f32) -> f32;
-}
-
-/// Cephes expf (within 2 ulp), as GCC compiles the C++: the two range-reduction steps are fnmadds.
-#[inline(always)]
-unsafe fn cephes<S: Simd>(x: S::V, plus1: bool) -> S::V {
-    let x = S::min(S::max(x, S::set(-87.3)), S::set(88.0));
-    let n = S::floor(S::fma(x, S::set(1.442_695_040_888_963_4), S::set(0.5)));
-    let x = S::fnmadd(n, S::set(0.693_359_375), x);
-    let x = S::fnmadd(n, S::set(-2.121_944_4e-4), x);
-    let mut y = S::set(1.987_569_15e-4);
-    y = S::fma(y, x, S::set(1.398_199_950_7e-3));
-    y = S::fma(y, x, S::set(8.333_451_907_3e-3));
-    y = S::fma(y, x, S::set(4.166_579_589_4e-2));
-    y = S::fma(y, x, S::set(1.666_666_545_9e-1));
-    y = S::fma(y, x, S::set(5.000_000_120_1e-1));
-    y = S::fma(y, S::mul(x, x), S::add(x, S::set(1.0)));
-    let p = S::pow2(n);
-    if plus1 {
-        S::fma(y, p, S::set(1.0))
-    } else {
-        S::mul(y, p)
-    }
-}
-
 #[derive(Clone, Copy)]
-pub struct Avx512;
+pub struct V(pub __m256);
 
-impl Simd for Avx512 {
-    const VL: usize = 16;
-    const MB: usize = 6;
-    const RB: usize = 4;
-    const NAME: &'static str = "avx512";
-    type V = __m512;
+impl Add for V {
+    type Output = V;
     #[inline(always)]
-    unsafe fn zero() -> __m512 {
-        _mm512_setzero_ps()
-    }
-    #[inline(always)]
-    unsafe fn set(a: f32) -> __m512 {
-        _mm512_set1_ps(a)
-    }
-    #[inline(always)]
-    unsafe fn ld(p: *const f32) -> __m512 {
-        _mm512_loadu_ps(p)
-    }
-    #[inline(always)]
-    unsafe fn ld_i8(p: *const i8) -> __m512 {
-        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p as *const __m128i)))
-    }
-    #[inline(always)]
-    unsafe fn ld_bf16(p: *const u16) -> __m512 {
-        _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(_mm256_loadu_si256(p as *const __m256i))))
-    }
-    #[inline(always)]
-    unsafe fn st(p: *mut f32, a: __m512) {
-        _mm512_storeu_ps(p, a)
-    }
-    #[inline(always)]
-    unsafe fn add(a: __m512, b: __m512) -> __m512 {
-        _mm512_add_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn sub(a: __m512, b: __m512) -> __m512 {
-        _mm512_sub_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn mul(a: __m512, b: __m512) -> __m512 {
-        _mm512_mul_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn div(a: __m512, b: __m512) -> __m512 {
-        _mm512_div_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn max(a: __m512, b: __m512) -> __m512 {
-        _mm512_max_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn min(a: __m512, b: __m512) -> __m512 {
-        _mm512_min_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn fma(a: __m512, b: __m512, c: __m512) -> __m512 {
-        _mm512_fmadd_ps(a, b, c)
-    }
-    #[inline(always)]
-    unsafe fn fnmadd(a: __m512, b: __m512, c: __m512) -> __m512 {
-        _mm512_fnmadd_ps(a, b, c)
-    }
-    /// `_mm512_reduce_add_ps` (GCC and clang alike): halves added, quarters added, then (s0 + s2) + (s1 + s3)
-    #[inline(always)]
-    unsafe fn sum(a: __m512) -> f32 {
-        let d = _mm512_castps_pd(a);
-        let s = _mm256_add_ps(_mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(d)), _mm256_castpd_ps(_mm512_extractf64x4_pd::<0>(d)));
-        let s = _mm_add_ps(_mm256_extractf128_ps::<1>(s), _mm256_castps256_ps128(s));
-        let t = _mm_add_ps(s, _mm_shuffle_ps::<0b01_00_11_10>(s, s));
-        _mm_cvtss_f32(t) + _mm_cvtss_f32(_mm_movehdup_ps(t))
-    }
-    #[inline(always)]
-    unsafe fn floor(a: __m512) -> __m512 {
-        _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(a)
-    }
-    #[inline(always)]
-    unsafe fn pow2(n: __m512) -> __m512 {
-        _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvtps_epi32(n), _mm512_set1_epi32(127))))
-    }
-    #[inline(always)]
-    unsafe fn rb(x: __m512) -> __m512 {
-        let u = _mm512_castps_si512(x);
-        let r = _mm512_add_epi32(_mm512_set1_epi32(0x7fff), _mm512_and_si512(_mm512_srli_epi32::<16>(u), _mm512_set1_epi32(1)));
-        _mm512_castsi512_ps(_mm512_and_si512(_mm512_add_epi32(u, r), _mm512_set1_epi32(0xffff_0000_u32 as i32)))
-    }
-    #[inline(always)]
-    unsafe fn exp(a: __m512) -> __m512 {
-        cephes::<Self>(a, false)
-    }
-    #[inline(always)]
-    unsafe fn exp1(a: __m512) -> __m512 {
-        cephes::<Self>(a, true)
-    }
-    #[inline(always)]
-    fn fmaf(a: f32, b: f32, c: f32) -> f32 {
-        a.mul_add(b, c)
+    fn add(self, b: V) -> V {
+        V(unsafe { _mm256_add_ps(self.0, b.0) })
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Avx2;
-
-impl Simd for Avx2 {
-    const VL: usize = 8;
-    const MB: usize = 6;
-    const RB: usize = 2;
-    const NAME: &'static str = "avx2";
-    type V = __m256;
+impl Sub for V {
+    type Output = V;
     #[inline(always)]
-    unsafe fn zero() -> __m256 {
-        _mm256_setzero_ps()
-    }
-    #[inline(always)]
-    unsafe fn set(a: f32) -> __m256 {
-        _mm256_set1_ps(a)
-    }
-    #[inline(always)]
-    unsafe fn ld(p: *const f32) -> __m256 {
-        _mm256_loadu_ps(p)
-    }
-    #[inline(always)]
-    unsafe fn ld_i8(p: *const i8) -> __m256 {
-        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i)))
-    }
-    #[inline(always)]
-    unsafe fn ld_bf16(p: *const u16) -> __m256 {
-        _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i))))
-    }
-    #[inline(always)]
-    unsafe fn st(p: *mut f32, a: __m256) {
-        _mm256_storeu_ps(p, a)
-    }
-    #[inline(always)]
-    unsafe fn add(a: __m256, b: __m256) -> __m256 {
-        _mm256_add_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn sub(a: __m256, b: __m256) -> __m256 {
-        _mm256_sub_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn mul(a: __m256, b: __m256) -> __m256 {
-        _mm256_mul_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn div(a: __m256, b: __m256) -> __m256 {
-        _mm256_div_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn max(a: __m256, b: __m256) -> __m256 {
-        _mm256_max_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn min(a: __m256, b: __m256) -> __m256 {
-        _mm256_min_ps(a, b)
-    }
-    #[inline(always)]
-    unsafe fn fma(a: __m256, b: __m256, c: __m256) -> __m256 {
-        _mm256_fmadd_ps(a, b, c)
-    }
-    #[inline(always)]
-    unsafe fn fnmadd(a: __m256, b: __m256, c: __m256) -> __m256 {
-        _mm256_fnmadd_ps(a, b, c)
-    }
-    #[inline(always)]
-    unsafe fn sum(a: __m256) -> f32 {
-        let s = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
-    }
-    #[inline(always)]
-    unsafe fn floor(a: __m256) -> __m256 {
-        _mm256_floor_ps(a)
-    }
-    #[inline(always)]
-    unsafe fn pow2(n: __m256) -> __m256 {
-        _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127))))
-    }
-    #[inline(always)]
-    unsafe fn rb(x: __m256) -> __m256 {
-        let u = _mm256_castps_si256(x);
-        let r = _mm256_add_epi32(_mm256_set1_epi32(0x7fff), _mm256_and_si256(_mm256_srli_epi32::<16>(u), _mm256_set1_epi32(1)));
-        _mm256_castsi256_ps(_mm256_and_si256(_mm256_add_epi32(u, r), _mm256_set1_epi32(0xffff_0000_u32 as i32)))
-    }
-    #[inline(always)]
-    unsafe fn exp(a: __m256) -> __m256 {
-        cephes::<Self>(a, false)
-    }
-    #[inline(always)]
-    unsafe fn exp1(a: __m256) -> __m256 {
-        cephes::<Self>(a, true)
-    }
-    #[inline(always)]
-    fn fmaf(a: f32, b: f32, c: f32) -> f32 {
-        a.mul_add(b, c)
+    fn sub(self, b: V) -> V {
+        V(unsafe { _mm256_sub_ps(self.0, b.0) })
     }
 }
 
-/// The C++ `struct vf { float v[8]; }` path of a build without AVX: lane-wise operations, `expf` and `rb`
-/// per lane, no fused multiply-adds anywhere.
-#[derive(Clone, Copy)]
-pub struct Scalar;
-
-#[inline(always)]
-fn lanes(f: impl Fn(usize) -> f32) -> [f32; 8] {
-    let mut r = [0.0; 8];
-    for (i, x) in r.iter_mut().enumerate() {
-        *x = f(i);
+impl Mul for V {
+    type Output = V;
+    #[inline(always)]
+    fn mul(self, b: V) -> V {
+        V(unsafe { _mm256_mul_ps(self.0, b.0) })
     }
-    r
 }
 
-impl Simd for Scalar {
-    const VL: usize = 8;
-    const MB: usize = 6;
-    const RB: usize = 2;
-    const NAME: &'static str = "scalar";
-    type V = [f32; 8];
+impl Div for V {
+    type Output = V;
     #[inline(always)]
-    unsafe fn zero() -> [f32; 8] {
-        [0.0; 8]
+    fn div(self, b: V) -> V {
+        V(unsafe { _mm256_div_ps(self.0, b.0) })
     }
+}
+
+impl V {
     #[inline(always)]
-    unsafe fn set(a: f32) -> [f32; 8] {
-        [a; 8]
+    pub fn zero() -> V {
+        V(unsafe { _mm256_setzero_ps() })
     }
+
     #[inline(always)]
-    unsafe fn ld(p: *const f32) -> [f32; 8] {
-        lanes(|i| *p.add(i))
+    pub fn set(a: f32) -> V {
+        V(unsafe { _mm256_set1_ps(a) })
     }
+
+    /// self * a + b
     #[inline(always)]
-    unsafe fn ld_i8(p: *const i8) -> [f32; 8] {
-        lanes(|i| *p.add(i) as f32)
+    pub fn fma(self, a: V, b: V) -> V {
+        V(unsafe { _mm256_fmadd_ps(self.0, a.0, b.0) })
     }
+
     #[inline(always)]
-    unsafe fn ld_bf16(p: *const u16) -> [f32; 8] {
-        lanes(|i| bf(*p.add(i)))
+    pub unsafe fn st(self, p: *mut f32) {
+        _mm256_storeu_ps(p, self.0)
     }
+
+    /// Stored as BF16, rounded to nearest even.
     #[inline(always)]
-    unsafe fn st(p: *mut f32, a: [f32; 8]) {
-        for (i, x) in a.iter().enumerate() {
-            *p.add(i) = *x;
+    pub unsafe fn st_bf16(self, p: *mut u16) {
+        let u = _mm256_castps_si256(self.0);
+        let odd = _mm256_and_si256(_mm256_srli_epi32::<16>(u), _mm256_set1_epi32(1));
+        let r = _mm256_srli_epi32::<16>(_mm256_add_epi32(_mm256_add_epi32(u, odd), _mm256_set1_epi32(0x7fff)));
+        let r = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi32(r, r));
+        _mm_storeu_si128(p as *mut __m128i, _mm256_castsi256_si128(r))
+    }
+
+    #[inline(always)]
+    pub fn sum(self) -> f32 {
+        unsafe {
+            let s = _mm_add_ps(_mm256_castps256_ps128(self.0), _mm256_extractf128_ps::<1>(self.0));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
         }
     }
+
     #[inline(always)]
-    unsafe fn add(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i] + b[i])
+    pub fn max(self) -> f32 {
+        unsafe {
+            let s = _mm_max_ps(_mm256_castps256_ps128(self.0), _mm256_extractf128_ps::<1>(self.0));
+            let s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+            _mm_cvtss_f32(_mm_max_ss(s, _mm_movehdup_ps(s)))
+        }
+    }
+
+    /// The larger, number by number.
+    #[inline(always)]
+    pub fn or(self, b: V) -> V {
+        V(unsafe { _mm256_max_ps(self.0, b.0) })
+    }
+
+    /// Cephes' expf, within 2 ulp.
+    #[inline(always)]
+    pub fn exp(self) -> V {
+        unsafe {
+            let x = _mm256_min_ps(_mm256_max_ps(self.0, _mm256_set1_ps(-87.3)), _mm256_set1_ps(88.0));
+            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)));
+            let x = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x);
+            let x = V(_mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), x));
+            let mut y = V::set(1.987_569_1e-4);
+            for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5] {
+                y = y.fma(x, V::set(c));
+            }
+            y = y.fma(x * x, x + V::set(1.0));
+            let p = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)));
+            y * V(_mm256_castsi256_ps(p))
+        }
+    }
+
+    #[inline(always)]
+    pub fn sigmoid(self) -> V {
+        V::set(1.0) / (V::set(1.0) + (V::zero() - self).exp())
+    }
+
+    #[inline(always)]
+    pub fn silu(self) -> V {
+        self * self.sigmoid()
+    }
+
+    /// gelu, the tanh approximation: x (1 + tanh u) / 2 = x sigmoid(2 u)
+    #[inline(always)]
+    pub fn gelu(self) -> V {
+        let c = V::set(2.0 * 0.797_884_6);
+        let u = (self * self * self).fma(V::set(0.044_715), self);
+        self * (c * u).sigmoid()
+    }
+
+    /// gelu: max(x, 0) - |x| erfc(|x| / sqrt 2) / 2, erfc within 1.5e-7 (Abramowitz and Stegun, 7.1.26)
+    #[inline(always)]
+    pub fn gelu_exact(self) -> V {
+        let a = self.or(V::zero() - self);
+        let t = V::set(1.0) / a.fma(V::set(0.327_591_1 * std::f32::consts::FRAC_1_SQRT_2), V::set(1.0));
+        let mut y = V::set(1.061_405_4);
+        for c in [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
+            y = y.fma(t, V::set(c));
+        }
+        self.or(V::zero()) - a * y * t * (a * a * V::set(-0.5)).exp() * V::set(0.5)
+    }
+}
+
+/// Numbers that are read as FP32.
+pub trait Number: Copy + 'static {
+    unsafe fn ld(p: *const Self) -> V;
+}
+
+impl Number for u16 {
+    #[inline(always)]
+    unsafe fn ld(p: *const u16) -> V {
+        V(_mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i)))))
+    }
+}
+
+impl Number for f32 {
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> V {
+        V(_mm256_loadu_ps(p))
+    }
+}
+
+/// A token's numbers as a matrix takes them: FP32, and for int8 rows integers of 16 bits times `by`, of each half of the stream.
+#[derive(Clone, Copy)]
+pub struct In {
+    pub f: *const f32,
+    pub q: *const i16,
+    pub by: [f32; 2],
+}
+
+impl In {
+    pub fn new(f: *const f32) -> In {
+        In { f, q: std::ptr::null(), by: [1.0; 2] }
+    }
+
+    /// With the integers, made in q, of two halves of n numbers: as large as fit, and so that no row's sum of int8 products overflows 32 bits.
+    pub unsafe fn fixed(f: *const f32, n: usize, q: *mut i16) -> In {
+        In { f, q, by: [0, n].map(|o| Self::fix(f.add(o), n, q.add(o))) }
+    }
+
+    unsafe fn fix(f: *const f32, n: usize, q: *mut i16) -> f32 {
+        let (sign, mut top, mut sum) = (_mm256_set1_ps(-0.0), _mm256_setzero_ps(), V::zero());
+        for i in (0..n).step_by(VL) {
+            let a = _mm256_andnot_ps(sign, f32::ld(f.add(i)).0);
+            top = _mm256_max_ps(top, a);
+            sum = sum + V(a);
+        }
+        let by = (V(top).max() / 32767.0).max(sum.sum() * (128.0 / 2147483648.0)).max(f32::MIN_POSITIVE);
+        let r = V::set(by.recip());
+        for i in (0..n).step_by(2 * VL) {
+            let [a, b] = [0, VL].map(|j| _mm256_cvtps_epi32((f32::ld(f.add(i + j)) * r).0));
+            _mm256_storeu_si256(q.add(i) as *mut __m256i, _mm256_permute4x64_epi64::<0b11011000>(_mm256_packs_epi32(a, b)));
+        }
+        by
+    }
+}
+
+/// What a matrix's rows are made of, N of them to a register, and how sums of their products with a token's numbers are made.
+pub trait Weight: Copy + 'static {
+    const N: usize;
+    type R: Copy;
+    unsafe fn zero() -> Self::R;
+    unsafe fn row(p: *const Self) -> Self::R;
+    unsafe fn x(x: &In, i: usize) -> Self::R;
+    unsafe fn acc(w: Self::R, x: Self::R, a: Self::R) -> Self::R;
+    unsafe fn sum(a: &[Self::R]) -> f32;
+}
+
+/// int8: exact in 32 bits, twice as many products a cycle as FP32's.
+impl Weight for i8 {
+    const N: usize = 16;
+    type R = __m256i;
+    #[inline(always)]
+    unsafe fn zero() -> __m256i {
+        _mm256_setzero_si256()
     }
     #[inline(always)]
-    unsafe fn sub(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i] - b[i])
+    unsafe fn row(p: *const i8) -> __m256i {
+        _mm256_cvtepi8_epi16(_mm_loadu_si128(p as *const __m128i))
     }
     #[inline(always)]
-    unsafe fn mul(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i] * b[i])
+    unsafe fn x(x: &In, i: usize) -> __m256i {
+        _mm256_loadu_si256(x.q.add(i) as *const __m256i)
     }
     #[inline(always)]
-    unsafe fn div(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i] / b[i])
+    unsafe fn acc(w: __m256i, x: __m256i, a: __m256i) -> __m256i {
+        _mm256_add_epi32(a, _mm256_madd_epi16(w, x))
     }
     #[inline(always)]
-    unsafe fn max(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| if a[i] < b[i] { b[i] } else { a[i] }) // std::max
+    unsafe fn sum(a: &[__m256i]) -> f32 {
+        V(_mm256_cvtepi32_ps(a.iter().fold(Self::zero(), |a, b| _mm256_add_epi32(a, *b)))).sum()
+    }
+}
+
+impl<T: Number> Weight for T {
+    const N: usize = VL;
+    type R = V;
+    #[inline(always)]
+    unsafe fn zero() -> V {
+        V::zero()
     }
     #[inline(always)]
-    unsafe fn min(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
-        lanes(|i| if b[i] < a[i] { b[i] } else { a[i] }) // std::min
+    unsafe fn row(p: *const T) -> V {
+        T::ld(p)
     }
     #[inline(always)]
-    unsafe fn fma(a: [f32; 8], b: [f32; 8], c: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i] * b[i] + c[i])
+    unsafe fn x(x: &In, i: usize) -> V {
+        f32::ld(x.f.add(i))
     }
     #[inline(always)]
-    unsafe fn fnmadd(a: [f32; 8], b: [f32; 8], c: [f32; 8]) -> [f32; 8] {
-        lanes(|i| c[i] - a[i] * b[i])
+    unsafe fn acc(w: V, x: V, a: V) -> V {
+        w.fma(x, a)
     }
     #[inline(always)]
-    unsafe fn sum(a: [f32; 8]) -> f32 {
-        a.iter().fold(0.0, |s, x| s + x)
-    }
-    #[inline(always)]
-    unsafe fn floor(a: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i].floor())
-    }
-    #[inline(always)]
-    unsafe fn pow2(n: [f32; 8]) -> [f32; 8] {
-        lanes(|i| f32::from_bits(((n[i] as i32 + 127) as u32) << 23))
-    }
-    #[inline(always)]
-    unsafe fn rb(a: [f32; 8]) -> [f32; 8] {
-        lanes(|i| rb(a[i]))
-    }
-    #[inline(always)]
-    unsafe fn exp(a: [f32; 8]) -> [f32; 8] {
-        lanes(|i| a[i].exp())
-    }
-    #[inline(always)]
-    unsafe fn exp1(a: [f32; 8]) -> [f32; 8] {
-        lanes(|i| 1.0 + a[i].exp())
-    }
-    #[inline(always)]
-    fn fmaf(a: f32, b: f32, c: f32) -> f32 {
-        a * b + c
+    unsafe fn sum(a: &[V]) -> f32 {
+        a.iter().fold(V::zero(), |a, b| a + *b).sum()
     }
 }
 
@@ -404,133 +279,47 @@ impl Simd for Scalar {
 mod tests {
     use super::*;
 
-    fn run<S: Simd>(f: impl Fn(f32) -> f32, g: impl Fn(S::V) -> S::V, xs: &[f32]) -> (Vec<f32>, Vec<f32>) {
-        let mut want = Vec::new();
-        let mut got = Vec::new();
-        for c in xs.chunks(S::VL) {
-            let mut buf = vec![0.0f32; S::VL];
-            buf[..c.len()].copy_from_slice(c);
-            let mut out = vec![0.0f32; S::VL];
-            unsafe { S::st(out.as_mut_ptr(), g(S::ld(buf.as_ptr()))) };
-            want.extend(buf.iter().map(|&x| f(x)));
-            got.extend(out);
-        }
-        (want, got)
+    fn map(f: impl Fn(V) -> V, x: [f32; 8]) -> [f32; 8] {
+        let mut y = [0.0; 8];
+        unsafe { f(f32::ld(x.as_ptr())).st(y.as_mut_ptr()) };
+        y
     }
 
-    fn inputs() -> Vec<f32> {
-        let mut v: Vec<f32> = (-2000..2000).map(|i| i as f32 * 0.0437).collect();
-        v.extend([0.0, -0.0, 1e-20, -1e-20, 87.0, -87.0, 100.0, -100.0, f32::INFINITY, -f32::INFINITY, 1.0 + f32::EPSILON]);
-        v
-    }
-
-    /// GCC's Cephes expf in scalar f32 arithmetic with the same contractions: a transcription of the constants
-    fn cephes_ref(x: f32) -> f32 {
-        let x = x.max(-87.3).min(88.0);
-        let n = x.mul_add(1.442_695_040_888_963_4, 0.5).floor();
-        let x = (-n).mul_add(0.693_359_375, x);
-        let x = (-n).mul_add(-2.121_944_4e-4, x);
-        let mut y = 1.987_569_15e-4_f32;
-        for c in [1.398_199_950_7e-3, 8.333_451_907_3e-3, 4.166_579_589_4e-2, 1.666_666_545_9e-1, 5.000_000_120_1e-1] {
-            y = y.mul_add(x, c);
-        }
-        y = y.mul_add(x * x, x + 1.0);
-        y * f32::from_bits(((n as i32 + 127) as u32) << 23)
-    }
-
-    fn ulps(a: f32, b: f32) -> i64 {
-        (a.to_bits() as i64 - b.to_bits() as i64).abs()
-    }
-
-    fn check_exp<S: Simd>() {
-        let xs: Vec<f32> = inputs().into_iter().filter(|x| x.abs() <= 87.0).collect();
-        let (_, got) = run::<S>(|x| x, |v| unsafe { S::exp(v) }, &xs);
-        for (x, g) in xs.iter().zip(&got) {
-            if S::NAME == "scalar" {
-                assert_eq!(g.to_bits(), x.exp().to_bits(), "exp({x})");
-            } else {
-                assert_eq!(g.to_bits(), cephes_ref(*x).to_bits(), "exp({x}) {g} vs {}", cephes_ref(*x));
+    #[test]
+    fn functions() {
+        for i in -2000..2000 {
+            let x: [f32; 8] = std::array::from_fn(|j| i as f32 * 0.043 + j as f32 * 0.003);
+            let off = |got: [f32; 8], want: &dyn Fn(f64) -> f64, by: f64| {
+                for (x, y) in x.iter().zip(got) {
+                    let w = want(*x as f64);
+                    assert!((y as f64 - w).abs() <= by * w.abs() + 1e-30, "{x}: {y} and {w}");
+                }
+            };
+            off(map(V::exp, x), &|x| x.exp(), 3e-7);
+            off(map(V::sigmoid, x), &|x| 1.0 / (1.0 + (-x).exp()), 5e-7);
+            off(map(V::silu, x), &|x| x / (1.0 + (-x).exp()), 5e-7);
+            let g = |x: f64| x / (1.0 + (-2.0 * (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).exp());
+            if x[0] > -5.0 {
+                off(map(V::gelu, x), &g, 1e-5);
             }
-            assert!(ulps(*g, x.exp()) <= 2, "exp({x}): {g} vs expf {} ({} ulp)", x.exp(), ulps(*g, x.exp()));
         }
-        let (_, got1) = run::<S>(|x| x, |v| unsafe { S::exp1(v) }, &xs);
-        for (x, g) in xs.iter().zip(&got1) {
-            assert!(ulps(*g, x.exp() + 1.0) <= 2, "exp1({x})");
-        }
-    }
-
-    fn check_rb<S: Simd>() {
-        let xs = inputs();
-        let (want, got) = run::<S>(rb, |v| unsafe { S::rb(v) }, &xs);
-        for ((x, w), g) in xs.iter().zip(&want).zip(&got) {
-            assert_eq!(w.to_bits(), g.to_bits(), "rb({x})");
-        }
-    }
-
-    fn check_sum<S: Simd>() {
-        // lanes chosen so every reduction order gives another sum
-        let xs: Vec<f32> = (0..S::VL).map(|i| 1.0 + (i as f32 + 1.0) * f32::EPSILON * if i % 2 == 0 { 1.0 } else { 3.0 }).collect();
-        let got = unsafe { S::sum(S::ld(xs.as_ptr())) };
-        let want = match S::VL {
-            16 => {
-                let h: Vec<f32> = (0..8).map(|i| xs[i + 8] + xs[i]).collect();
-                let q: Vec<f32> = (0..4).map(|i| h[i + 4] + h[i]).collect();
-                (q[0] + q[2]) + (q[1] + q[3])
-            }
-            8 if S::NAME == "avx2" => {
-                let q: Vec<f32> = (0..4).map(|i| xs[i] + xs[i + 4]).collect();
-                (q[0] + q[2]) + (q[1] + q[3])
-            }
-            _ => xs.iter().fold(0.0, |s, x| s + x),
-        };
-        assert_eq!(got.to_bits(), want.to_bits(), "{}: {got} vs {want}", S::NAME);
-    }
-
-    fn check_loads<S: Simd>() {
-        let i8s: Vec<i8> = (0..16).map(|i| (i * 17 - 100) as i8).collect();
-        let bfs: Vec<u16> = (0..16).map(|i| tobf(i as f32 * -1.5)).collect();
-        let mut out = vec![0.0f32; 16];
-        unsafe { S::st(out.as_mut_ptr(), S::ld_i8(i8s.as_ptr())) };
-        assert!(out[..S::VL].iter().zip(&i8s).all(|(o, i)| *o == *i as f32));
-        unsafe { S::st(out.as_mut_ptr(), S::ld_bf16(bfs.as_ptr())) };
-        assert!(out[..S::VL].iter().zip(&bfs).all(|(o, b)| *o == bf(*b)));
-    }
-
-    fn all<S: Simd>() {
-        check_exp::<S>();
-        check_rb::<S>();
-        check_sum::<S>();
-        check_loads::<S>();
+        // x (1 + erf(x / sqrt 2)) / 2
+        let x = [-3.0, -1.0, -0.1, 0.0, 0.2, 1.0, 2.5, 6.0];
+        let want = [-0.004_049_694, -0.158_655_25, -0.046_017_216, 0.0, 0.115_851_94, 0.841_344_75, 2.484_475_8, 6.0];
+        map(V::gelu_exact, x).iter().zip(want).for_each(|(a, b)| assert!((a - b).abs() < 5e-7, "{a} and {b}"));
     }
 
     #[test]
-    fn scalar() {
-        all::<Scalar>();
-        let xs = inputs();
-        let (want, got) = run::<Scalar>(|x| x.exp(), |v| unsafe { Scalar::exp(v) }, &xs);
-        assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()));
-    }
-
-    #[test]
-    fn avx2() {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            all::<Avx2>();
+    fn bf16() {
+        let x = [1.0, 1.0 + 2.0f32.powi(-8), 1.0 + 3.0 * 2.0f32.powi(-8), -0.3, 1e-20, 0.0, -7.77, 3e9];
+        let mut y = [0u16; 8];
+        unsafe { f32::ld(x.as_ptr()).st_bf16(y.as_mut_ptr()) };
+        assert_eq!((bf(y[1]), bf(y[2])), (1.0, 1.0 + 2.0f32.powi(-6))); // ties to even
+        for (a, b) in x.iter().zip(y) {
+            assert!((a - bf(b)).abs() <= a.abs() / 256.0);
         }
-    }
-
-    #[test]
-    fn avx512() {
-        if is_x86_feature_detected!("avx512f") {
-            all::<Avx512>();
-        }
-    }
-
-    #[test]
-    fn bf16_rounding() {
-        assert_eq!(tobf(1.0), 0x3f80);
-        assert_eq!(rb(1.0 + 2.0f32.powi(-8)), 1.0); // ties to even
-        assert_eq!(rb(1.0 + 3.0 * 2.0f32.powi(-8)), 1.0 + 2.0f32.powi(-6));
-        assert!(rb(f32::NAN).is_nan());
-        assert_eq!(rb(f32::INFINITY), f32::INFINITY);
+        assert_eq!(map(|_| unsafe { u16::ld(y.as_ptr()) }, x), y.map(bf));
+        assert_eq!(V::set(2.0).sum(), 16.0);
+        assert_eq!(unsafe { f32::ld(x.as_ptr()) }.max(), 3e9);
     }
 }

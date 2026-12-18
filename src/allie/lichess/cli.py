@@ -1,4 +1,4 @@
-"""allie-bot: export | play | selfplay | bench."""
+"""allie-bot: play | selfplay | bench."""
 
 import argparse
 import json
@@ -10,51 +10,18 @@ import threading
 import time
 import traceback
 
-import torch
 
+def engine(c):
+    from .engine import Engine
 
-def model(c):
-    from .api import resolve
-    from .model import Model
-
-    if c.threads:
-        torch.set_num_threads(c.threads)
-    dtype = dict(bfloat16=torch.bfloat16, float32=torch.float32)[c.dtype]
-    int8 = c.int8 if c.int8 is not None else c.device == "cpu" and dtype == torch.bfloat16
-    m = Model(resolve(c.model), c.device, dtype, c.active_experts or None, int8,
-              c.backend or None, c.threads or None)  # fmt: skip
-    if m.fast is not None:
-        # the kernels' pool does the heavy work on `threads` pinned CPUs; torch's own ops (cache copies,
-        # softmaxes) on as many more threads fight it for the same CPUs: -13% a search leaf on 6 CPUs
-        torch.set_num_threads(1)
-    return m
-
-
-def searcher(c, m):
-    """play.mode's search on model m: calibrated's KL search (calibration.py) and strongest's coverage search
-    (play.search), both native on the Rust engine (treers). Off the engine only strongest searches
-    (tree.Coverage on allie.search's C++ tree, --extra search); calibrated plays the policy there."""
-    strongest = c.play.mode == "strongest" and c.play.search
-    if c.play.mode == "calibrated" and (name := m.config.get("name")) != "allie-2.1":
-        logging.getLogger("allie").warning(
-            "%s is playing the calibration fitted for Allie 2.1 (calibration.py, behaviour.json), and may not play at "
-            "its rating; for Allie 2.0, check out commit cad41559",
-            name,
-        )
-    if m.fast is not None and c.play.mode == "calibrated":
-        from . import calibration
-        from .treers import KL
-
-        return KL(calibration.GROW, calibration.READ, views=calibration.VIEWS)
-    if m.fast is not None and strongest:
-        from .treers import Coverage
-
-        return Coverage()
-    if strongest:
-        from .tree import Coverage
-
-        return Coverage()
-    return None
+    e = Engine.load(c.model, c.look, c.strength, c.threads, c.backend)
+    if c.play.mode == "calibrated" and not e.constants:
+        raise SystemExit("calibrated mode needs strength.json, beside the networks or named by `strength`")
+    if c.play.mode == "strongest" and c.play.search not in e.net.sizes:
+        raise SystemExit(f"play.search: one of {e.net.sizes}")
+    looks = c.play.mode == "calibrated" or c.play.mode == "strongest" and c.play.search > 0
+    logging.getLogger("allie").info("Allie 2.2%s, %s mode, %d threads", "S" * looks, c.play.mode, e.net.threads)
+    return e
 
 
 def watch(bot, path):
@@ -72,10 +39,6 @@ def dump(out, path):
 def main():
     p = argparse.ArgumentParser(prog="allie-bot", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
-    e = sub.add_parser("export", help="training checkpoint -> safetensors export")
-    e.add_argument("checkpoint")
-    e.add_argument("out")
-    e.add_argument("--name", required=True, help="its name in config.json (the release: allie-2.1)")
     run = sub.add_parser("play", help="play on Lichess (token: LICHESS_TOKEN)")
     run.add_argument("--drain-file", help="once this file exists, finish the games and exit")
     run.add_argument("--log", help="append the log here (reopened after a failed write; while "
@@ -92,7 +55,7 @@ def main():
     for x in (run, s, b):
         x.add_argument("--config", required=True)
         x.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                       help="override a config key, e.g. play.search=25")  # fmt: skip
+                       help="override a config key, e.g. play.rating=1800")  # fmt: skip
     for x in (s, b):
         x.add_argument("--out", help="write the result here (JSON)")
     a = p.parse_args()
@@ -117,27 +80,22 @@ def main():
                 listener.abandon(note)
             finally:
                 os._exit(1)
+    if a.command == "play":
+        os._exit(0)  # chats' threads may be in the engine: Python would end them there, which aborts the process
 
 
 def run_command(a):
-    if a.command == "export":
-        from .export import main as export
-
-        print(json.dumps(export(a.checkpoint, a.out, a.name), indent=1))
-        return
     from .config import load
 
     c = load(a.config, a.set)
     if a.command == "play":
         from .bot import Bot
         from .client import Lichess
-        from .engine import Engine
 
         token = os.environ.get("LICHESS_TOKEN")
         if not token:
             sys.exit("set LICHESS_TOKEN to the bot account's API token (bot:play)")
-        m = model(c)
-        bot = Bot(c, Lichess(token, c.url), Engine(m), searcher(c, m))
+        bot = Bot(c, Lichess(token, c.url), engine(c))
         if a.drain_file:
             threading.Thread(target=watch, args=(bot, a.drain_file), daemon=True).start()
         signal.signal(signal.SIGUSR1, lambda *_: bot.drain())
@@ -146,13 +104,11 @@ def run_command(a):
         return
     from .selfplay import bench, selfplay
 
-    m = model(c)
     if a.command == "selfplay":
-        args = (a.games, a.opponent, a.base, a.increment)
-        out = selfplay(c, m, searcher(c, m), *args)
+        out = selfplay(c, engine(c), a.games, a.opponent, a.base, a.increment)
         print(json.dumps(out["summary"], indent=1))
     else:
-        out = bench(c, m, searcher(c, m), a.moves, a.concurrent)
+        out = bench(c, engine(c), a.moves, a.concurrent)
         print(json.dumps(out, indent=1))
     dump(out, a.out)
 

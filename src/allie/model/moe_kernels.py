@@ -5,7 +5,7 @@ routed() runs the experts of T tokens' k routes, sorted by expert (order: the ro
 slot, in expert order; se: their experts; offsets: cumulative routes per expert):
   forward   up:        pre = x[route // k] @ up[e] (BF16, sorted rows), y = silu(a) * b, a | b = pre
             scatter:   y @ down[e] into route order, then the gated combine over each token's k slots
-  backward  dgates:    expanded @ grad (bmm), expanded recomputed by the scatter unless saved
+  backward  dgates:    expanded @ grad (bmm), expanded recomputed by the scatter unless saved (DGATES: in dx)
             down_wgrad: y^T @ (gate * grad[route // k]), per expert
             dx:        d pre = SwiGLU backward at pre of (gate * grad[route // k]) @ down[e]^T
             up_wgrad:  x[route // k]^T @ d pre, per expert
@@ -28,6 +28,7 @@ k valid wires, sorts it.
 
 import functools
 import operator
+from typing import Optional
 
 import torch
 import triton
@@ -66,8 +67,57 @@ V3 = WIDE | dict(
 )
 
 
+# --smoe-small (bitwise): tuned on sm_89 at d384 h48, d512 h64 and d640 h80, E256 top-16, 56K tokens, 16 to 32 chunks
+SMALL = False
+TINY = dict(
+    up=(256, 32, 64, 4, 2),
+    dx=(64, 64, 128, 4, 3),
+    scatter=(64, 128, 16, 4, 2),
+    scatter2=(64, 128, 32, 4, 3),
+    up_wgrad=(128, 128, 128, 4, 2),
+    down_wgrad=(32, 128, 64, 4, 2),
+)
+
+
+# the same at E64 top-4, 53K tokens, 4 chunks: d384 h192, then d448 h224
+FEW = dict(
+    up=(64, 64, 128, 4, 2),
+    dx=(64, 64, 128, 8, 3),
+    scatter=(128, 128, 32, 4, 3),
+    scatter2=(128, 128, 32, 4, 3),
+    up_wgrad=(128, 256, 64, 8, 2),
+    down_wgrad=(32, 128, 64, 4, 3),
+)
+FEW_WIDE = dict(
+    up=(64, 64, 64, 4, 3),
+    dx=(64, 128, 128, 8, 2),
+    scatter=(64, 256, 32, 4, 3),
+    scatter2=(64, 128, 64, 4, 3),
+    up_wgrad=(32, 256, 128, 8, 2),
+    down_wgrad=(128, 128, 128, 4, 2),
+)
+
+
+# the same at d1024 h512, 1 chunk
+BROAD = dict(
+    up=(128, 128, 64, 8, 3),
+    dx=(64, 128, 128, 8, 3),
+    scatter=(128, 256, 32, 8, 3),
+    scatter2=(128, 256, 64, 8, 3),
+    up_wgrad=(32, 256, 128, 8, 3),
+    down_wgrad=(64, 128, 256, 8, 3),
+)
+
+
 def tiles(h):
     """The tile tuples for expert hidden width h."""
+    if SMALL and h <= 128:
+        wide = dict(dx=(64, 128, 128, 8, 3), up_wgrad=(64, 256, 128, 8, 3), down_wgrad=(32, 64, 128, 4, 2))
+        return TINY if h <= 64 else TINY | wide
+    if SMALL and h <= 256:
+        return FEW if h <= 192 else FEW_WIDE
+    if SMALL and h % 128 == 0:
+        return BROAD
     return NARROW if -h % 128 >= 64 else V3 if TUNED else WIDE
 
 
@@ -107,6 +157,25 @@ def _rows(TILES, OFF, tile, E: tl.constexpr, BM: tl.constexpr, SEARCH: tl.conste
     first = tl.load(TILES + lo - 1, lo > 0, other=0)
     rows = tl.load(OFF + lo - 1, lo > 0, other=0) + (tile - first) * BM + tl.arange(0, BM)
     return lo, rows, rows < tl.load(OFF + lo)
+
+
+@triton.jit
+def _turns(OFF, TILES, TURNS, MIX: tl.constexpr, E: tl.constexpr, EP: tl.constexpr, BM: tl.constexpr):
+    """TILES: tile_prefix. TURNS: the tiles in order or, MIX, by their place, as a fraction, among their expert's"""
+    tile, ids = tl.program_id(0), tl.arange(0, EP)
+    start = tl.load(OFF + ids - 1, (ids > 0) & (ids < E), other=0)
+    sizes = tl.where(ids < E, (tl.load(OFF + ids, ids < E, other=0) - start + BM - 1) // BM, 0).to(tl.int32)
+    ends = tl.cumsum(sizes, 0)
+    if tile == 0:
+        tl.store(TILES + ids, ends.to(tl.int64), ids < E)
+    e = tl.sum(tl.where((ids < E) & (ends <= tile), 1, 0), 0)
+    if e < E:
+        turn = tile
+        if MIX:  # after the tiles of a smaller fraction (2 j + 1) / size, or the same and a smaller expert
+            size = tl.sum(tl.where(ids == e, sizes, 0), 0)
+            j = tile - tl.sum(tl.where(ids < e, sizes, 0), 0)
+            turn = tl.sum((((2 * j + 1) * sizes - tl.where(ids >= e, 1, 0)) // size + 1) // 2, 0)
+        tl.store(TURNS + turn, tile)
 
 
 @triton.jit
@@ -153,10 +222,10 @@ def _up(X, W, ORDER, OFF, TILES, PRE, Y,
 
 
 @triton.jit
-def _dx(DY, W, GATES, ORDER, OFF, TILES, PRE, OUT,
+def _dx(DY, W, GATES, ORDER, OFF, TILES, PRE, OUT, DG, R,
         SY0: tl.constexpr, SY1: tl.constexpr,
         SW0: tl.constexpr, SW1: tl.constexpr, SW2: tl.constexpr,
-        E: tl.constexpr, D: tl.constexpr, H: tl.constexpr, FAN: tl.constexpr,
+        E: tl.constexpr, D: tl.constexpr, H: tl.constexpr, FAN: tl.constexpr, DGATES: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SEARCH: tl.constexpr):
     tile, n = tl.program_id(0) // tl.cdiv(H, BN), tl.program_id(0) % tl.cdiv(H, BN)
     if tile < tl.load(TILES + E - 1):
@@ -180,6 +249,102 @@ def _dx(DY, W, GATES, ORDER, OFF, TILES, PRE, OUT,
         da, db = _swiglu_bwd(acc.to(OUT.dtype.element_ty).to(tl.float32), a, b)
         tl.store(OUT + p, da, mask)
         tl.store(OUT + p + H, db, mask)
+        if DGATES:  # (y @ down) . grad = y . (gate * grad @ down^T) / gate, this hidden tile's part
+            s = tl.sum(acc * _swiglu(a, b), 1)
+            tl.store(DG + n * R + route, tl.where(gate == 0, 0.0, s / gate), valid)
+
+
+@triton.jit
+def _pair(x, y):
+    return (x + y) * 0.7071067811865476, (x - y) * 0.7071067811865476
+
+
+@triton.jit
+def _half(X, W, xi, e, c, valid, SX: tl.constexpr, SW0: tl.constexpr, SW1: tl.constexpr, SW2: tl.constexpr,
+          D: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    """X[xi, :D] @ W[e, :, c]"""
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, D, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(X + xi[:, None] * SX + k[None, :], valid[:, None] & (k < D)[None, :], other=0)
+        w = W + e.to(tl.int64) * SW0 + k[:, None] * SW1 + c[None, :] * SW2
+        acc = tl.dot(x, tl.load(w, (k < D)[:, None] & (c < N)[None, :], other=0), acc)
+    return acc
+
+
+@triton.jit
+def _split_up(X, W, GATES, ORDER, OFF, TILES, TURNS, PRE, Y, SX: tl.constexpr, SW: tl.constexpr, SW0: tl.constexpr,
+              SW1: tl.constexpr, SW2: tl.constexpr, E: tl.constexpr, D: tl.constexpr, H: tl.constexpr,
+              TOPK: tl.constexpr, GATED: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+              SEARCH: tl.constexpr):
+    """_up with X, W and Y in even and odd halves, D, H each (arch mirrored), PRE in their sums and differences: the gates
+    of one and the other, the values; Y times the routes' gates"""
+    tile, n = tl.program_id(0) // tl.cdiv(H, BN), tl.program_id(0) % tl.cdiv(H, BN)
+    if tile < tl.load(TILES + E - 1):
+        e, rows, valid = _rows(TILES, OFF, tl.load(TURNS + tile), E, BM, SEARCH)
+        route = tl.load(ORDER + rows, valid, other=0)
+        h, c = n * BN + tl.arange(0, BN), n * 2 * BN + tl.arange(0, 2 * BN)
+        c = tl.where(c // 2 < H, c // 2 + c % 2 * H, 2 * H)  # gate and value columns interleaved
+        even = _half(X, W, route // TOPK, e, c, valid, SX, SW0, SW1, SW2, D, 2 * H, BM, 2 * BN, BK)
+        odd = _half(X + D, W + SW, route // TOPK, e, c, valid, SX, SW0, SW1, SW2, D, 2 * H, BM, 2 * BN, BK)
+        even, odd = _pair(even, odd)
+        a, b = tl.split(tl.reshape(even, (BM, BN, 2)))
+        u, v = tl.split(tl.reshape(odd, (BM, BN, 2)))
+        mask = valid[:, None] & (h < H)[None, :]
+        p = PRE + rows[:, None] * (4 * H) + h[None, :]
+        tl.store(p, a.to(tl.bfloat16), mask)
+        tl.store(p + H, u.to(tl.bfloat16), mask)
+        tl.store(p + 2 * H, b.to(tl.bfloat16), mask)
+        tl.store(p + 3 * H, v.to(tl.bfloat16), mask)
+        y, z = _pair(_swiglu(a, b), _swiglu(u, v))
+        if GATED:
+            gate = tl.load(GATES + route, valid, other=0).to(tl.float32)[:, None]
+            y, z = y * gate, z * gate
+        tl.store(Y + rows[:, None] * (2 * H) + h[None, :], y.to(tl.bfloat16), mask)
+        tl.store(Y + rows[:, None] * (2 * H) + H + h[None, :], z.to(tl.bfloat16), mask)
+
+
+@triton.jit
+def _split_act(u, v, PRE, OUT, GATES, rows, route, h, valid, H: tl.constexpr):
+    """OUT's columns h from the paired products u and v; the gates' gradient"""
+    mask = valid[:, None] & (h < H)[None, :]
+    p = rows[:, None] * (4 * H) + h[None, :]
+    a, c = tl.load(PRE + p, mask, other=0).to(tl.float32), tl.load(PRE + p + H, mask, other=0).to(tl.float32)
+    b, d = tl.load(PRE + p + 2 * H, mask, other=0).to(tl.float32), tl.load(PRE + p + 3 * H, mask, other=0).to(tl.float32)
+    s, r = tl.sigmoid(a), tl.sigmoid(c)
+    dg = tl.sum(u * (a * s * b) + v * (c * r * d), 1)
+    gate = tl.load(GATES + route, valid, other=0).to(tl.float32)[:, None]
+    u, v = u * gate, v * gate
+    x, y = _pair(u * b * s * (1.0 + a * (1.0 - s)), v * d * r * (1.0 + c * (1.0 - r)))
+    tl.store(OUT + p, x.to(tl.bfloat16), mask)
+    tl.store(OUT + p + 2 * H, y.to(tl.bfloat16), mask)
+    x, y = _pair(u * (a * s), v * (c * r))
+    tl.store(OUT + p + H, x.to(tl.bfloat16), mask)
+    tl.store(OUT + p + 3 * H, y.to(tl.bfloat16), mask)
+    return dg
+
+
+@triton.jit
+def _split_dx(DY, W, GATES, ORDER, OFF, TILES, TURNS, PRE, OUT, DG, R, SY: tl.constexpr, SW: tl.constexpr,
+              SW0: tl.constexpr, SW1: tl.constexpr, SW2: tl.constexpr, E: tl.constexpr, D: tl.constexpr,
+              H: tl.constexpr, FAN: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+              SEARCH: tl.constexpr):
+    """_dx likewise, OUT in halves: the even one's gates, its values, the odd one's. BN columns at a time are few registers, 2 BN
+    in a product fewer reads"""
+    tile, n = tl.program_id(0) // tl.cdiv(H, 2 * BN), tl.program_id(0) % tl.cdiv(H, 2 * BN)
+    if tile < tl.load(TILES + E - 1):
+        e, rows, valid = _rows(TILES, OFF, tl.load(TURNS + tile), E, BM, SEARCH)
+        route = tl.load(ORDER + rows, valid, other=0)
+        c = tl.arange(0, 2 * BN)
+        h, c = n * 2 * BN + tl.arange(0, BN), n * 2 * BN + c // 2 + c % 2 * BN
+        even = _half(DY, W, route // FAN, e, c, valid, SY, SW0, SW1, SW2, D, H, BM, 2 * BN, BK)
+        odd = _half(DY + D, W + SW, route // FAN, e, c, valid, SY, SW0, SW1, SW2, D, H, BM, 2 * BN, BK)
+        u, v = _pair(even, odd)
+        u0, u1 = tl.split(tl.reshape(u, (BM, BN, 2)))
+        v0, v1 = tl.split(tl.reshape(v, (BM, BN, 2)))
+        dg = _split_act(u0, v0, PRE, OUT, GATES, rows, route, h, valid, H)
+        dg += _split_act(u1, v1, PRE, OUT, GATES, rows, route, h + BN, valid, H)
+        tl.store(DG + n * R + route, dg, valid)
 
 
 @triton.jit
@@ -232,20 +397,25 @@ def _scatter(X_ptr, stride_xm: tl.constexpr, stride_xk: tl.constexpr,
 
 
 @triton.jit
+def _part(p, K, N):
+    """Expert and tile of program p of a weight's grad: an expert's tiles in turn, while its rows are in L2."""
+    return p // (K * N), p // N % K, p % N
+
+
+@triton.jit
 def _down_wgrad(DY, X, GATES, ORDER, OFF, OUT,
                 SY0: tl.constexpr, SY1: tl.constexpr, SX0: tl.constexpr, SX1: tl.constexpr,
                 SO0: tl.constexpr, SO1: tl.constexpr, SO2: tl.constexpr,
-                K: tl.constexpr, N: tl.constexpr, FAN: tl.constexpr,
+                K: tl.constexpr, N: tl.constexpr, FAN: tl.constexpr, ADD: tl.constexpr,
                 BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     """OUT[e] = X[rows of e]^T @ (gate * DY[route // FAN]), the gate multiply rounded to BF16."""
-    p0, p1 = tl.swizzle2d(tl.program_id(0), tl.program_id(1), tl.num_programs(0), tl.num_programs(1), 4)
-    e = p0 // tl.cdiv(K, BK)
-    ki = p0 % tl.cdiv(K, BK) * BK + tl.arange(0, BK)
-    ni = p1 * BN + tl.arange(0, BN)
+    e, ki, ni = _part(tl.program_id(0), tl.cdiv(K, BK), tl.cdiv(N, BN))
+    ki, ni = ki * BK + tl.arange(0, BK), ni * BN + tl.arange(0, BN)
     start = tl.load(OFF + e - 1, e > 0, other=0).to(tl.int32)
     end = tl.load(OFF + e).to(tl.int32)
     rr = start + tl.arange(0, BM)
-    acc = tl.zeros((BK, BN), tl.float32)
+    ptr = OUT + e.to(tl.int64) * SO0 + ki[:, None].to(tl.int64) * SO1 + ni[None, :].to(tl.int64) * SO2
+    acc = tl.load(ptr, (ki < K)[:, None] & (ni < N)[None, :], other=0.0).to(tl.float32) if ADD else tl.zeros((BK, BN), tl.float32)
     for block in range(tl.cdiv(end - start, BM)):
         rows = rr + block * BM
         route = tl.load(ORDER + rows, rows < end, other=0)
@@ -255,7 +425,6 @@ def _down_wgrad(DY, X, GATES, ORDER, OFF, OUT,
                      (rows < end)[:, None] & (ni < N)[None, :], other=0)
         yy = (yy.to(tl.float32) * gate[:, None]).to(DY.dtype.element_ty)
         acc += tl.dot(xx, yy, out_dtype=tl.float32, allow_tf32=True)
-    ptr = OUT + e.to(tl.int64) * SO0 + ki[:, None].to(tl.int64) * SO1 + ni[None, :].to(tl.int64) * SO2
     tl.store(ptr, acc, (ki < K)[:, None] & (ni < N)[None, :])
 
 
@@ -263,24 +432,24 @@ def _down_wgrad(DY, X, GATES, ORDER, OFF, OUT,
 def _up_wgrad(DY, X, ORDER, OFF, OUT,
               SY0: tl.constexpr, SY1: tl.constexpr, SX0: tl.constexpr, SX1: tl.constexpr,
               SO0: tl.constexpr, SO1: tl.constexpr, SO2: tl.constexpr,
-              K: tl.constexpr, N: tl.constexpr, FAN: tl.constexpr,
+              K: tl.constexpr, N: tl.constexpr, E: tl.constexpr, FAN: tl.constexpr, ADD: tl.constexpr,
               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    """OUT[e] = X[route // FAN]^T @ DY[rows of e]: the token inputs gathered, not copied k times."""
-    p0, p1 = tl.swizzle2d(tl.program_id(0), tl.program_id(1), tl.num_programs(0), tl.num_programs(1), 4)
-    e = p0 // tl.cdiv(K, BK)
-    ki = p0 % tl.cdiv(K, BK) * BK + tl.arange(0, BK)
-    ni = p1 * BN + tl.arange(0, BN)
+    """OUT[e] = X[route // FAN]^T @ DY[rows of e]: the token inputs gathered, not copied k times; OUT[E + e]: from the next
+    columns of both"""
+    part, ki, ni = _part(tl.program_id(0), tl.cdiv(K, BK), tl.cdiv(N, BN))
+    e, X, DY = part % E, X + part // E * K, DY + part // E * N
+    ki, ni = ki * BK + tl.arange(0, BK), ni * BN + tl.arange(0, BN)
     start = tl.load(OFF + e - 1, e > 0, other=0).to(tl.int32)
     end = tl.load(OFF + e).to(tl.int32)
     rr = start + tl.arange(0, BM)
-    acc = tl.zeros((BK, BN), tl.float32)
+    ptr = OUT + part.to(tl.int64) * SO0 + ki[:, None].to(tl.int64) * SO1 + ni[None, :].to(tl.int64) * SO2
+    acc = tl.load(ptr, (ki < K)[:, None] & (ni < N)[None, :], other=0.0).to(tl.float32) if ADD else tl.zeros((BK, BN), tl.float32)
     for block in range(tl.cdiv(end - start, BM)):
         rows = rr + block * BM
         xi = tl.load(ORDER + rows, rows < end, other=0) // FAN
         xx = tl.load(X + ki[:, None] * SX1 + xi[None, :] * SX0, (ki < K)[:, None] & (rows < end)[None, :], other=0)
         yy = tl.load(DY + rows[:, None] * SY0 + ni[None, :] * SY1, (rows < end)[:, None] & (ni < N)[None, :], other=0)
         acc += tl.dot(xx, yy, out_dtype=tl.float32, allow_tf32=True)
-    ptr = OUT + e.to(tl.int64) * SO0 + ki[:, None].to(tl.int64) * SO1 + ni[None, :].to(tl.int64) * SO2
     tl.store(ptr, acc, (ki < K)[:, None] & (ni < N)[None, :])
 
 
@@ -296,44 +465,99 @@ def up_op(x: torch.Tensor, w: torch.Tensor, order: torch.Tensor, offsets: torch.
               num_warps=warps, num_stages=stages)
 
 
-@torch.library.custom_op("allie_smoe::dx", mutates_args={"out"})
+@torch.library.custom_op("allie_smoe::dx", mutates_args={"out", "dg"})
 def dx_op(dy: torch.Tensor, w: torch.Tensor, gates: torch.Tensor, order: torch.Tensor,
-          offsets: torch.Tensor, tiles: torch.Tensor, pre: torch.Tensor, out: torch.Tensor,
+          offsets: torch.Tensor, tiles: torch.Tensor, pre: torch.Tensor, out: torch.Tensor, dg: torch.Tensor,
           bm: int, bn: int, bk: int, warps: int, stages: int) -> None:
     e, h = w.shape[0], w.shape[-1]
     grid = ((triton.cdiv(order.numel(), bm) + e - 1) * triton.cdiv(h, bn),)
-    _dx[grid](dy, w, gates, order, offsets, tiles, pre, out, *dy.stride(), *w.stride(),
-              e, dy.shape[1], h, gates.shape[1], bm, bn, bk, e.bit_length() + 1,
+    dgates = dg.numel() > 0
+    _dx[grid](dy, w, gates, order, offsets, tiles, pre, out, dg if dgates else out, order.numel(),
+              *dy.stride(), *w.stride(), e, dy.shape[1], h, gates.shape[1], dgates, bm, bn, bk, e.bit_length() + 1,
               num_warps=warps, num_stages=stages)
 
 
-@torch.library.custom_op("allie_smoe::scatter", mutates_args={"out"})
-def scatter_op(x: torch.Tensor, w: torch.Tensor, se: torch.Tensor, order: torch.Tensor,
-               rows: torch.Tensor, out: torch.Tensor, bm: int, bn: int, bk: int, warps: int,
-               stages: int) -> None:
+def launch_scatter(x: torch.Tensor, w: torch.Tensor, se: torch.Tensor, order: torch.Tensor,
+                   rows: torch.Tensor, out: torch.Tensor, bm: int, bn: int, bk: int, warps: int,
+                   stages: int) -> None:
     grid = (triton.cdiv(order.numel(), bm) * triton.cdiv(out.shape[1], bn),)
     _scatter[grid](x, *x.stride(), w, *w.stride(), out, *out.stride(), order, se, rows,
                    order.numel(), x.shape[1], w.shape[-1], w.shape[0],
                    rows.numel() > 0, bm, bn, bk, num_warps=warps, num_stages=stages)
 
 
+scatter_op = torch.library.custom_op("allie_smoe::scatter", launch_scatter, mutates_args={"out"})
+
+
 @torch.library.custom_op("allie_smoe::down_wgrad", mutates_args={"out"})
 def down_wgrad_op(dy: torch.Tensor, x: torch.Tensor, gates: torch.Tensor, order: torch.Tensor,
-                  offsets: torch.Tensor, out: torch.Tensor, bm: int, bn: int, bk: int, warps: int,
+                  offsets: torch.Tensor, out: torch.Tensor, add: bool, bm: int, bn: int, bk: int, warps: int,
                   stages: int) -> None:
-    grid = (offsets.numel() * triton.cdiv(x.shape[-1], bk), triton.cdiv(dy.shape[-1], bn))
+    grid = (offsets.numel() * triton.cdiv(x.shape[-1], bk) * triton.cdiv(dy.shape[-1], bn),)
     _down_wgrad[grid](dy, x, gates, order, offsets, out, *dy.stride(), *x.stride(), *out.stride(),
-                      x.shape[-1], dy.shape[-1], gates.shape[1], bm, bn, bk,
+                      x.shape[-1], dy.shape[-1], gates.shape[1], add, bm, bn, bk,
                       num_warps=warps, num_stages=stages)
 
 
-@torch.library.custom_op("allie_smoe::up_wgrad", mutates_args={"out"})
-def up_wgrad_op(dy: torch.Tensor, x: torch.Tensor, order: torch.Tensor, offsets: torch.Tensor,
-                out: torch.Tensor, fan: int, bm: int, bn: int, bk: int, warps: int, stages: int) -> None:
-    grid = (offsets.numel() * triton.cdiv(x.shape[-1], bk), triton.cdiv(dy.shape[-1], bn))
-    _up_wgrad[grid](dy, x, order, offsets, out, *dy.stride(), *x.stride(), *out.stride(),
-                    x.shape[-1], dy.shape[-1], fan, bm, bn, bk, num_warps=warps, num_stages=stages)
+def launch_up_wgrad(dy: torch.Tensor, x: torch.Tensor, order: torch.Tensor, offsets: torch.Tensor,
+                    out: torch.Tensor, fan: int, add: bool, bm: int, bn: int, bk: int, warps: int, stages: int) -> None:
+    parts, k, n = out.shape
+    grid = (parts * triton.cdiv(k, bk) * triton.cdiv(n, bn),)
+    _up_wgrad[grid](dy, x, order, offsets, out, *dy.stride(), *x.stride(), *out.stride(), k, n, offsets.numel(), fan,
+                    add, bm, bn, bk, num_warps=warps, num_stages=stages)
+
+
+up_wgrad_op = torch.library.custom_op("allie_smoe::up_wgrad", launch_up_wgrad, mutates_args={"out"})
 # fmt: on
+
+
+def split_tiles(h):
+    """The split kernels' tiles, tuned on sm_89 at E64 top-4, widths 384 to 1024 (h: half an expert's hidden width)."""
+    wide, whole = h >= 256, h % 64 == 0
+    return dict(
+        up=(128, 64, 64, 8, 3) if wide else (64, 64, 64, 8, 3) if whole else (128, 32, 64, 8, 3),
+        dx=(64, 64, 64, 8, 3),
+        scatter=(128, 128, 32, 4, 3),
+        scatter2=(128, 128, 64, 4, 3),
+        up_wgrad=(32, 256, 128, 8, 3) if wide else (32, 128, 128, 4, 3),
+        down_wgrad=(32, 128, 128, 4, 3),
+    )
+
+
+def turns(w, offsets, n, bm):
+    """tile_prefix and the order in which the at most n tiles run: if the weights w fit in L2, a stretch of tokens at a time,
+    whatever their experts, so that its routes find its rows there."""
+    tiles, out, e = torch.empty_like(offsets), offsets.new_empty(n, dtype=torch.int32), offsets.numel()
+    mix = 1 < e and w.numel() * w.element_size() < 48 << 20
+    _turns[(n,)](offsets, tiles, out, mix, e, triton.next_power_of_2(e), bm, num_warps=1)
+    return tiles, out
+
+
+def split_up(x, w, order, offsets, k, gates=None):
+    """up of x in halves, w [2, E, D, 2H]: pre, and y times the gates."""
+    (_, e, d, h), n = w.shape, order.numel()
+    h, pre, y = h // 2, x.new_empty(n, 2 * h), x.new_empty(n, h)
+    bm, bn, bk, warps, stages = split_tiles(h)["up"]
+    tiles = triton.cdiv(n, bm) + e - 1
+    _split_up[(tiles * triton.cdiv(h, bn),)](
+        x, w, x if gates is None else gates, order, offsets, *turns(w, offsets, tiles, bm), pre, y, x.stride(0),
+        *w.stride(), e, d, h, k, gates is not None, bm, bn, bk, e.bit_length() + 1, num_warps=warps, num_stages=stages,
+    )  # fmt: skip
+    return pre, y
+
+
+def split_dx(dy, w, gates, order, offsets, pre):
+    """dx of dy in halves, w [2, E, D, H]: d pre, the gates' grad."""
+    (_, e, d, h), n = w.shape, order.numel()
+    bm, bn, bk, warps, stages = split_tiles(h)["dx"]
+    gates, out, parts = gates.contiguous(), torch.empty_like(pre), triton.cdiv(h, 2 * bn)
+    dg = pre.new_empty((parts, n), dtype=torch.float32)
+    tiles = triton.cdiv(n, bm) + e - 1
+    _split_dx[(tiles * parts,)](
+        dy, w, gates, order, offsets, *turns(w, offsets, tiles, bm), pre, out, dg, n, dy.stride(0), *w.stride(), e, d, h,
+        gates.shape[1], bm, bn, bk, e.bit_length() + 1, num_warps=warps, num_stages=stages,
+    )  # fmt: skip
+    return out, dg.sum(0).view(gates.shape).to(gates.dtype)
 
 
 def up(x, w, order, offsets, k, save=True):
@@ -348,38 +572,42 @@ def up(x, w, order, offsets, k, save=True):
 
 def dx(dy, w, gates, order, offsets, pre):
     """d pre from the combine's output grad dy through the gated down input grad (w [E, D, H])
-    and the SwiGLU backward at pre."""
+    and the SwiGLU backward at pre; and the gates' grad if DGATES, else None."""
     gates = gates.contiguous()
     assert pre.is_contiguous() and pre.shape == (order.numel(), 2 * w.shape[-1])
     out = torch.empty_like(pre)
     cfg = tiles(w.shape[-1])["dx"]
-    dx_op(dy, w, gates, order, offsets, tile_prefix(offsets, cfg[0]), pre, out, *cfg)
-    return out
+    shape = (-(-w.shape[-1] // cfg[1]), order.numel()) if DGATES else 0
+    dg = pre.new_empty(shape, dtype=torch.float32)
+    dx_op(dy, w, gates, order, offsets, tile_prefix(offsets, cfg[0]), pre, out, dg, *cfg)
+    return out, dg.sum(0).view(gates.shape).to(gates.dtype) if DGATES else None
 
 
-def scatter(x, w, se, order, h, rows=None):
+def scatter(x, w, se, order, h, rows=None, op=scatter_op):
     """Rows x in expert order (x[rows], se[rows] if given) times their expert's w [E, K, N], written
-    back in route order; h: the experts' hidden width (K is h or 2h)."""
+    back in route order; h: the experts' hidden width (K is h or 2h). op: launch_scatter inside another op,
+    which needs no dispatch."""
     if rows is not None and not TUNED:
         x, se, rows = x[rows], se[rows], None
     out = x.new_empty((order.numel(), w.shape[-1]))
     rows = order.new_empty(0) if rows is None else rows
-    scatter_op(x, w, se, order, rows, out, *tiles(h)["scatter" if w.shape[1] == h else "scatter2"])
+    op(x, w, se, order, rows, out, *tiles(h)["scatter" if w.shape[1] == h else "scatter2"])
     return out
 
 
-def down_wgrad(dy, y, gates, order, offsets):
-    """The down weight's grad [E, H, D], in its own layout (AccumulateGrad keeps it as is)."""
+def down_wgrad(dy, y, gates, order, offsets, out=None, add=False):
+    """The down weight's grad [E, H, D], in its own layout (AccumulateGrad keeps it as is), into out or added to it."""
     gates = gates.contiguous()
-    out = dy.new_empty((offsets.numel(), y.shape[-1], dy.shape[-1]))
-    down_wgrad_op(dy, y, gates, order, offsets, out, *tiles(y.shape[-1])["down_wgrad"])
+    out = dy.new_empty((offsets.numel(), y.shape[-1], dy.shape[-1])) if out is None else out
+    down_wgrad_op(dy, y, gates, order, offsets, out, add, *tiles(y.shape[-1])["down_wgrad"])
     return out
 
 
-def up_wgrad(dpre, x, order, offsets, k):
-    """The transposed up weight's grad [E, D, 2H], a view of the up weight's [E, 2H, D] layout."""
-    out = dpre.new_empty((offsets.numel(), dpre.shape[-1], x.shape[-1])).transpose(1, 2)
-    up_wgrad_op(dpre, x, order, offsets, out, k, *tiles(dpre.shape[-1] // 2)["up_wgrad"])
+def up_wgrad(dpre, x, order, offsets, k, out=None, add=False):
+    """The transposed up weight's grad [E, D, 2H], a view of the up weight's [E, 2H, D] layout, into out or added to it."""
+    out = dpre.new_empty((offsets.numel(), dpre.shape[-1], x.shape[-1])) if out is None else out
+    out = out.transpose(1, 2)
+    up_wgrad_op(dpre, x, order, offsets, out, k, add, *tiles(dpre.shape[-1] // 2)["up_wgrad"])
     return out
 
 
@@ -404,6 +632,9 @@ DISCARD = False  # a checkpoint's first forward is running: it drops what the fo
 # blocks under an eager checkpoint save the [T, k, D] down output (their recompute holds it until their own backward);
 # False: their recompute skips it and their backward reruns it (train.trainer --moe-remat)
 SAVE_EXPANDED = True
+# --moe-dgates: the gates' grad from dx's products, so the backward neither reruns nor saves the down output, and the
+# input grad's sum over slots in the combine kernel (the same sums in another order: not bitwise)
+DGATES = False
 # the [T * k, D] products (the down output, dh before its sum over the k slots) in this many token chunks, each chunk's
 # routes in expert order: the same rows from the same kernels (--moe-chunks); where the backward reruns the down output
 # (blocks out of a checkpoint, or with --moe-remat), the gates' grad is a batched matmul per chunk, which need not
@@ -411,15 +642,26 @@ SAVE_EXPANDED = True
 CHUNKS = 1
 
 
-def chunks(order, k):
+def chunk_table(order, n=None):
+    """chunks()'s rows and routes, every chunk's in turn [2, T * k] (SMALL; else None): the forward's for the backward."""
+    if not SMALL or (n or CHUNKS) == 1:
+        return None
+    m = order.numel() // (n or CHUNKS)
+    rows = torch.sort((order // m).to(torch.uint8), stable=True).indices
+    return torch.stack((rows, order[rows] % m))
+
+
+def chunks(order, k, table=None, n=None):
     """Token chunks of the routes in expert order: (first token, end, the chunk's rows, their routes in the chunk)."""
-    t = order.numel() // k
-    if CHUNKS == 1:
+    t, parts = order.numel() // k, n or CHUNKS
+    if parts == 1:
         return [(0, t, None, order)]
-    assert t % CHUNKS == 0
-    n = t // CHUNKS
-    if TUNED and CHUNKS <= 256:  # each chunk's positions in ascending order: a stable sort by chunk, one byte
-        rows = torch.sort((order // (n * k)).to(torch.uint8), stable=True).indices.view(CHUNKS, -1)
+    assert t % parts == 0
+    n = t // parts
+    if table is not None:
+        return [(i * n, (i + 1) * n, *p.unbind()) for i, p in enumerate(table.split(n * k, 1))]
+    if TUNED and parts <= 256:  # each chunk's positions in ascending order: a stable sort by chunk, one byte
+        rows = torch.sort((order // (n * k)).to(torch.uint8), stable=True).indices.view(parts, -1)
     else:
         inv = torch.empty_like(order)
         inv[order] = torch.arange(order.numel(), device=order.device)
@@ -436,8 +678,15 @@ def gates_grad(y, down, se, order, grad, k):
     return torch.cat(parts) if len(parts) > 1 else parts[0]
 
 
-def input_grad(dpre, up, se, order, k):
+SUM = True  # input_grad's: False: model.router --moe-join's kernel does it
+
+
+def input_grad(dpre, up, se, order, k, table=None):
     """scatter(dpre, up).view(T, k, D).sum(-2), chunk by chunk; up [E, 2H, D]."""
+    if not SUM:
+        return scatter(dpre, up, se, order, up.shape[1] // 2, op=launch_scatter)
+    if DGATES:
+        return input_grad_op(dpre, up, se, order, k, table)
     if TUNED:  # each chunk's sum in place
         dh = dpre.new_empty(order.numel() // k, up.shape[-1])
         for lo, hi, r, d in chunks(order, k):
@@ -499,17 +748,37 @@ def combine_into(expanded, gates, out, bt=8, bd=512, warps=4):
     )
 
 
+@torch.library.custom_op("allie_smoe::input_grad", mutates_args=())
+def input_grad_op(
+    dpre: torch.Tensor, up: torch.Tensor, se: torch.Tensor, order: torch.Tensor, k: int, table: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """input_grad, opaque: a compiled graph would run every chunk's scatter before the first sum, out of L2 by then."""
+    dh = dpre.new_empty(order.numel() // k, up.shape[-1])
+    ones = dpre.new_ones(dh.shape[0], k)
+    for lo, hi, r, d in chunks(order, k, table):
+        e = scatter(dpre, up, se, d, up.shape[1] // 2, r, launch_scatter)
+        combine_into(e.view(hi - lo, k, -1), ones[lo:hi], dh[lo:hi])
+        del e  # one chunk at a time
+    return dh
+
+
+@input_grad_op.register_fake
+def _(dpre, up, se, order, k, table):
+    return dpre.new_empty(order.numel() // k, up.shape[-1])
+
+
 @torch.library.custom_op("allie_smoe::routed_out", mutates_args=())
 def routed_out(
-    y: torch.Tensor, down: torch.Tensor, se: torch.Tensor, order: torch.Tensor, gates: torch.Tensor
-) -> torch.Tensor:
+    y: torch.Tensor, down: torch.Tensor, se: torch.Tensor, order: torch.Tensor, gates: torch.Tensor,
+    table: Optional[torch.Tensor] = None,
+) -> torch.Tensor:  # fmt: skip
     """combine_op(scatter(y, down), gates) chunk by chunk, the down output never whole; a recompute skips it."""
     out = y.new_empty(gates.shape[0], down.shape[-1])
     if REPLAY:
         return out
     k = gates.shape[1]
-    for lo, hi, r, d in chunks(order, k):
-        e = scatter(y, down, se, d, y.shape[1], r).view(hi - lo, k, -1)
+    for lo, hi, r, d in chunks(order, k, table):
+        e = scatter(y, down, se, d, y.shape[1], r, launch_scatter).view(hi - lo, k, -1)
         if TUNED:
             combine_into(e, gates[lo:hi].contiguous(), out[lo:hi])
         else:
@@ -519,7 +788,7 @@ def routed_out(
 
 
 @routed_out.register_fake
-def _(y, down, se, order, gates):
+def _(y, down, se, order, gates, table=None):
     return y.new_empty(gates.shape[0], down.shape[-1])
 
 
@@ -529,25 +798,27 @@ class Routed(torch.autograd.Function):
         pre, y = up(x, up_t, order, offsets, k)
         saved = x, up_t, down, se, order, offsets, gates, pre, y
         ctx.k = k
-        if remat or not SAVE_EXPANDED:
-            ctx.save_for_backward(*saved)
-            return routed_out(y, down, se, order, gates)
+        if remat or DGATES or not SAVE_EXPANDED:
+            table = chunk_table(order)
+            ctx.save_for_backward(*saved, table)
+            return routed_out(y, down, se, order, gates, table)
         expanded = scatter(y, down, se, order, y.shape[1]).view(*gates.shape, down.shape[-1])
-        ctx.save_for_backward(*saved, expanded)
+        ctx.save_for_backward(*saved, None, expanded)
         return combine_op(expanded, gates)
 
     @staticmethod
     def backward(ctx, grad):
-        x, up_t, down, se, order, offsets, gates, pre, y, *kept = ctx.saved_tensors
+        x, up_t, down, se, order, offsets, gates, pre, y, table, *kept = ctx.saved_tensors
         if kept:
             dgates = (kept[0] @ grad.unsqueeze(-1)).squeeze(-1)
-        else:
+        elif not DGATES:
             dgates = gates_grad(y, down, se, order, grad, ctx.k)
         del kept
         ddown = down_wgrad(grad, y, gates, order, offsets)
-        dpre = dx(grad, down.permute(0, 2, 1), gates, order, offsets, pre)
+        dpre, dg = dx(grad, down.permute(0, 2, 1), gates, order, offsets, pre)
+        dgates = dg if DGATES else dgates
         dup = up_wgrad(dpre, x, order, offsets, ctx.k)
-        dh = input_grad(dpre, up_t.permute(0, 2, 1), se, order, ctx.k)
+        dh = input_grad(dpre, up_t.permute(0, 2, 1), se, order, ctx.k, table)
         return dh, dup, ddown, None, None, None, None, dgates, None
 
 

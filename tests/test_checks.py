@@ -69,6 +69,7 @@ def check(name, *args, torchrun=0, env=None, marks=(), id=None):
         check("async_checkpoint"),
         check("center_first"),
         check("modelexp_run", marks=STUDY),
+        check("modelexp_tables", marks=STUDY),
         check("moe_quantile"),
         check("prune_final"),
         check("signal_handlers", marks=TRITON36),
@@ -100,9 +101,8 @@ def check(name, *args, torchrun=0, env=None, marks=(), id=None):
             marks=GPU + TWO + DATA,
             id="checkpoint_resume-2",
         ),
-        check("nanogpt_knobs", torchrun=1, marks=GPU + DATA),
+        check("nanogpt_knobs", torchrun=1, marks=GPU + DATA + STUDY),
         check("xsa", torchrun=1, marks=GPU + DATA),
-        check("lichess_export", torchrun=1, marks=GPU),
         check(
             "moe_nongemm",
             "kernels",

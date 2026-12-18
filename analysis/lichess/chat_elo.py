@@ -90,10 +90,14 @@ RUBRIC_GAME = """
 This case is a whole game in which the opponent never wrote a word. The options are all the lines the bot posted in that \
 game, beyond the fixed greeting they share. Judge the game's chat as a whole, including how much of it there is."""
 
-RUBRIC_NEUTRAL = RUBRIC[: RUBRIC.index("5. Silence when")] + """\
+RUBRIC_NEUTRAL = (
+    RUBRIC[: RUBRIC.index("5. Silence when")]
+    + """\
 5. Silence is a valid choice, neither better nor worse in itself: an apt friendly line can beat silence, and silence can \
 beat a line that adds nothing.
-""" + RUBRIC[RUBRIC.index("\nLength is not quality"):]  # robustness: does a conclusion lean on the frozen rubric's taste for silence?
+"""
+    + RUBRIC[RUBRIC.index("\nLength is not quality") :]
+)  # robustness: does a conclusion lean on the frozen rubric's taste for silence?
 
 HARD_PROMPT = """\
 You check one chat line of Allie, a chess bot on Lichess (openly a bot, chat written by an AI), written at the moment \
@@ -187,8 +191,12 @@ def extract(a):
         elif m := re.match(r"chat timing \(([^)]+)\): waited ([\d.]+) s, first token ([\d.]+) s, model ([\d.]+) s, "
                            r"post (\S+?)(?: s)?, total ([\d.]+) s, \$([\d.]+)", rest):  # fmt: skip
             wait, sec, total = float(m[2]), float(m[4]), float(m[6])
-            start = max(t - total + wait, g.get("heard", 0) + 0.001)  # rounded in the log: never before what it answered
-            own = [p for p in pend[gid] if p[0] >= start - 0.05 and (p[2] or m[5] != "-")]  # "-": nothing of its own went out
+            start = max(
+                t - total + wait, g.get("heard", 0) + 0.001
+            )  # rounded in the log: never before what it answered
+            own = [
+                p for p in pend[gid] if p[0] >= start - 0.05 and (p[2] or m[5] != "-")
+            ]  # "-": nothing of its own went out
             g["fixed"] += [[p[0], p[1]] for p in pend[gid] if p not in own and not p[2]]
             pend[gid] = []
             posted = [p[1] for p in own if not p[2]]
@@ -475,7 +483,9 @@ class Variant:
 
 def last_result(chat, g):
     last = g["last"]
-    fake = SimpleNamespace(white=last["white"], status=last["status"], winner=last["winner"], sans=[0] * (last["plies"] or 0))
+    fake = SimpleNamespace(
+        white=last["white"], status=last["status"], winner=last["winner"], sans=[0] * (last["plies"] or 0)
+    )
     return chat.Chatter.result(fake)
 
 
@@ -505,7 +515,9 @@ def make_sim(chat):
 
         def start(self, e):
             opp, ago = chat.opponent(e, self.me), self.g.get("ago")
-            TLS.recent = {opp: (time.monotonic() - ago, last_result(chat, self.g))} if ago is not None and ago < 900 else {}
+            TLS.recent = (
+                {opp: (time.monotonic() - ago, last_result(chat, self.g))} if ago is not None and ago < 900 else {}
+            )
             super().start(e)
             if self.system:
                 head = self.system[1]["text"]
@@ -662,7 +674,12 @@ def make_game(chat, g, p, v, views, model, seed, script, targets=frozenset(), en
         c.chatlog.append([c.where(), "Allie", text, len(c.sans)])
 
     client = SimpleNamespace(chat=say, chat_lines=lambda gid, **kw: [])
-    bot = SimpleNamespace(me=BOT.lower(), config=SimpleNamespace(chat=cfg, play=Play(rating="opponent", offset=g["ours"] - g["theirs"])), client=client, engine=engine)
+    bot = SimpleNamespace(
+        me=BOT.lower(),
+        config=SimpleNamespace(chat=cfg, play=Play(rating="opponent", offset=g["ours"] - g["theirs"])),
+        client=client,
+        engine=engine,
+    )
     match = SimpleNamespace(bot=bot, gid=g["gid"], over=False)
     c = box["c"] = make_sim(chat)(match, seed, g, views, v, model, script, targets)
     c.times, c.all = times, p["moves"]
@@ -728,13 +745,12 @@ def key_of(g, p):
 def views(a):
     """The bot's view at each ply from the real engine (Chatter.see), through the real chat's update."""
     chat = load_chat()
-    from allie.lichess.cli import model
+    from allie.lichess import cli
     from allie.lichess.config import load
-    from allie.lichess.engine import Engine
 
     games, pgn, sp = read("games.json"), read("pgn.json"), read("split.json")
     config = load(a.config)
-    engine = Engine(model(config))
+    engine = cli.engine(config)
     v = Variant("views", engine=True)
     patch(chat, v)
     done = E / "data" / "views.jsonl.gz"
@@ -758,7 +774,6 @@ def views(a):
             f.write(json.dumps(dict(gid=gid, v=out)) + "\n")
             f.flush()
             print(n, gid, f"{time.time() - t0:.1f} s", flush=True)
-    engine.close()
 
 
 def frozen():
@@ -769,12 +784,11 @@ def frozen():
 def check(a):
     """The stepped Sim against the real threaded Chatter on the real engine: the same system and turns, byte for byte."""
     chat = load_chat()
-    from allie.lichess.cli import model
+    from allie.lichess import cli
     from allie.lichess.config import load
-    from allie.lichess.engine import Engine
 
     games, pgn, sp, vs = read("games.json"), read("pgn.json"), read("split.json"), frozen()
-    engine = Engine(model(load(a.config)))
+    engine = cli.engine(load(a.config))
     v = Variant("check", engine=True)
     labels = read("labels.json")
     ids = [
@@ -831,14 +845,24 @@ def check(a):
         if not same:
             for x, y in zip(a1, a2):
                 if x != y:
-                    x, y = (json.dumps(json.loads(z), sort_keys=True, ensure_ascii=False, indent=0).split("\n") for z in (x, y))
+                    x, y = (
+                        json.dumps(json.loads(z), sort_keys=True, ensure_ascii=False, indent=0).split("\n")
+                        for z in (x, y)
+                    )
                     for u, w in zip(x, y):
                         if u != w:  # dev games only: this may print a game's notes
-                            print(" first diff", [z for z in difflib.ndiff(re.split(r"(?<=\\n)", u), re.split(r"(?<=\\n)", w)) if z[0] in "+-"][:8], flush=True)
+                            print(
+                                " first diff",
+                                [
+                                    z
+                                    for z in difflib.ndiff(re.split(r"(?<=\\n)", u), re.split(r"(?<=\\n)", w))
+                                    if z[0] in "+-"
+                                ][:8],
+                                flush=True,
+                            )
                             break
                     break
     print("mismatches", bad, "of", len(ids))
-    engine.close()
 
 
 # the decision points, the judge's context
@@ -894,7 +918,9 @@ def prepare(a):
             lines, times = [], arrivals(g, len(p["moves"]))
             for x in g["calls"]:
                 k = bisect.bisect_right(times, x["start"])
-                where = "after the game" if x["start"] > g["over"] else "start" if not k else chat.num(k - 1) + sans[k - 1]
+                where = (
+                    "after the game" if x["start"] > g["over"] else "start" if not k else chat.num(k - 1) + sans[k - 1]
+                )
                 lines += [[where, t, k] for t in x["posted"]]
             dps.append(ctx | dict(i=-1, unit="game", sans=sans, fens=fens, status=g["status"], winner=g["winner"],
                                   reason="game", labels=["quiet"]))  # fmt: skip
@@ -1261,7 +1287,10 @@ def hard(a):
                     at = r["posted"].index(t)
                     pos = board_text(d["fens"][min(r["plies"][at], len(d["fens"]) - 1)])
                     state = "the game is over" if r["where"][at] == "after the game" else "the game is on"
-                    case = context(d) + f"\nThe opponent never wrote. The line, posted at {r['where'][at]}, {state}. Position then: {pos}\n{t}\n"
+                    case = (
+                        context(d)
+                        + f"\nThe opponent never wrote. The line, posted at {r['where'][at]}, {state}. Position then: {pos}\n{t}\n"
+                    )
                 else:
                     case = context(d) + f"\nThe line:\n{t}\n"
                 case = re.sub(re.escape(d["name"]), "<opponent>", case, flags=re.I)
@@ -1389,9 +1418,13 @@ def agree(a):
     two = {(r["gid"], r["i"]): r for r in rows(E / "judge" / f"{other}.jsonl") if not r.get("auto")}
     both = [k for k in one if k in two]
     same = sum(one[k]["better"] == two[k]["better"] for k in both)
-    flat = sum(one[k]["better"] != "tie" and two[k]["better"] != "tie" and one[k]["better"] != two[k]["better"] for k in both)
+    flat = sum(
+        one[k]["better"] != "tie" and two[k]["better"] != "tie" and one[k]["better"] != two[k]["better"] for k in both
+    )
     side = Counter(two[k]["position"] for k in both)
-    print(f"{len(both)} pairs: same verdict {same / len(both):.3f}, opposite winners {flat / len(both):.3f}; second run position {dict(side)}, A share {side['A'] / max(side['A'] + side['B'], 1):.3f}")
+    print(
+        f"{len(both)} pairs: same verdict {same / len(both):.3f}, opposite winners {flat / len(both):.3f}; second run position {dict(side)}, A share {side['A'] / max(side['A'] + side['B'], 1):.3f}"
+    )
     autos = [r for r in rows(E / "judge" / f"{base}.jsonl") if r.get("auto")]
     for name, d in (("first", one), ("second", two)):
         recs = [d[k] for k in both] + autos

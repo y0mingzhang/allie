@@ -1,31 +1,39 @@
 # Allie on Lichess
 
-`allie.lichess` runs Allie 2.1 as a [Lichess bot](https://lichess.org/api#tag/Bot), and predicts moves from
-Python or the command line. It needs no GPU: one CPU process holds the model once and plays several games at
-a time.
+`allie.lichess` runs Allie 2.2 as a [Lichess bot](https://lichess.org/api#tag/Bot), and predicts moves from Python or the command
+line. It needs no GPU: one CPU process holds the networks once and plays several games at a time. **Allie 2.2** is the model alone: it
+reads the game and says what a human would play. **Allie 2.2S** is the model with its lookahead: where the rule says that it pays, it
+looks at 16 to 256 positions below the one at hand, corrects the model's word by what it finds there, and plays at the strength of
+humans of its rating.
 
-- **Model.** A plain-PyTorch port of the trained network (`model.py`, the reference), run by default through
-  a fast path: Allie's Rust engine on CPU (`fastrs.py`, `rust/allie-fast`), CUDA graphs on GPU (`fast.py`). Each game keeps
-  its own key-value cache, so a move costs one or two new tokens. Concurrent games are batched into one step.
+- **Networks.** `model.safetensors` (the model) and `look.safetensors` (the lookahead's own last blocks, the small network that reads
+  the tree, and the rule for how many positions a move gets), written by `export.py` from training checkpoints and by `quantize.py` in
+  int8. Allie's Rust engine (`rust/allie-fast`) runs them; `reference.py` computes the same in plain PyTorch, about 1 s a move, and is
+  what the engine is checked against. Each game keeps what later positions read of earlier ones, so a move reads one or two new positions.
 - **Inputs as in training.** The game header carries both ratings and the time control. Each move carries the
-  board, both clocks and the mover's previous think time, computed as the training data computes them.
+  board, both clocks and the mover's previous think time, computed as the training data computes them (`tokens.py`).
+- **Strength.** `strength.json` beside the networks has how many positions a move gets and how strongly their values count, by time
+  control (`strength.py`). It is fitted for one pair of networks and names them by hash: in `calibrated` mode the bot doesn't start
+  without it, nor with one of other networks. The package's own is a stand-in for tests.
 - **Client.** The Bot API over the standard library (`client.py`): challenges, game streams, moves, draws,
   resignation, reconnects and rate limits.
 
+Allie 2.1's bot is at [commit 53e4de8f](https://github.com/y0mingzhang/allie/tree/53e4de8f), Allie 2.0's at
+[cad41559](https://github.com/y0mingzhang/allie/tree/cad41559): check out the whole of it.
+
 ## Setup
 
-1. **Install.** `uv sync --extra bot --extra fast` in a clone (or `uv tool install "allie[bot] @ git+https://github.com/y0mingzhang/allie"`,
-   without the engine). `fast` builds the Rust engine: Linux on x86-64 (AVX-512, AVX2 or neither), with
-   [Rust](https://rustup.rs) 1.89 or later. Without it (or elsewhere) the model runs the PyTorch reference,
-   about three times slower, and `calibrated` mode does not search.
-2. **Weights.** By default the bot downloads [`yimingzhang/allie-2.1`](https://huggingface.co/yimingzhang/allie-2.1)
-   from Hugging Face on first start (18 GB). The previous release, `yimingzhang/allie-2.0` (11 GB), runs
-   from a checkout of the whole of [commit cad41559](https://github.com/y0mingzhang/allie/tree/cad41559) (`git checkout cad41559` before step 1, or `allie@cad41559` in `uv tool install`), whose code,
-   calibration and default model are its own. To serve a training checkpoint instead, export it once and set
-   `model` to the directory:
+1. **Install.** `uv sync --extra bot --extra fast` in a clone. `fast` builds the Rust engine: Linux on x86-64, with
+   [Rust](https://rustup.rs) 1.89 or later. Without it, `backend = "torch"` runs the reference.
+2. **Networks.** `model` in the config is a directory or a Hugging Face repo with `model.safetensors`, `look.safetensors` and
+   `strength.json`; `look` and `strength` name other files to use instead. The config's is
+   [`yimingzhang/allie-2.2`](https://huggingface.co/yimingzhang/allie-2.2), downloaded at the first start (0.8 GB). From training checkpoints:
    ```sh
-   allie-bot export results/pretrain/allie-2.1/last.pt exports/allie-2.1 --name allie-2.1
+   python -m allie.lichess.export model CHECKPOINT DIR/model.safetensors
+   python -m allie.lichess.export look CHECKPOINT NETS RULE DIR/look.safetensors
+   python -m allie.lichess.quantize DIR DIR8 GAMES      # int8; a GPU, 7 minutes
    ```
+   and `strength.json` by `allie.testtime.strength` and `calibrate` ([all the steps](../../../docs/DETAILS.md#reproducing-allie-22)).
 3. **Create a bot account.** Bot accounts must be new accounts that have never played a game. Create one on
    lichess.org, then make a personal API token with the `bot:play` scope at
    <https://lichess.org/account/oauth/token/create?scopes[]=bot:play>. Upgrade the account once:
@@ -48,52 +56,50 @@ a time.
 ```python
 from allie.lichess.api import Allie
 
-allie = Allie.from_pretrained()  # yimingzhang/allie-2.1; int8 on CPU, BF16 on GPU
+allie = Allie.from_pretrained("yimingzhang/allie-2.2")  # or a directory
 allie.predict("1. e4 e5 2. Nf3", white_elo=1800, black_elo=1750, time_control="180+2")
+allie.predict("1. e4 e5 2. Nf3", 1800, 1750, "180+2", search=64)  # Allie 2.2S, after a look at 64 positions
 allie.analyze(["e2e4", "e7e5"], 1500, 1500, "60+0", clocks=[60, 59])  # also win/draw/loss and think time
 allie.play("1. e4 e5 2. Nf3", elo=1200)  # a move sampled as a 1200 player would play it
 ```
 
-On the command line: `allie-predict "1. e4 e5 2. Nf3" --elo 1800 --tc 180+2` prints the most likely moves,
-the win / draw / loss probabilities and the expected think time. The same code ships in the Hugging Face
-repository, so `transformers` alone runs it (`AutoModel.from_pretrained("yimingzhang/allie-2.1",
-trust_remote_code=True)`, see the model card).
+On the command line: `allie-predict "1. e4 e5 2. Nf3" --elo 1800 --tc 180+2 --search 64 --model DIR` prints the most likely moves, the win /
+draw / loss probabilities and the expected think time.
 
 ## Playing styles
 
 | `play.mode` | What it does |
 |---|---|
-| `human` (default) | Samples a move from the model's predicted distribution for a player of `play.rating`, at `play.temperature` (1 = the model's own distribution). `rating = "opponent"` mirrors the opponent's rating, as the original Allie did. |
-| `strongest` | Plays the most likely move of a player of `play.rating` (for example 2800). With `play.search` = 5, 8, 25 or 128, it runs `allie.search`'s coverage search with the output calibration fitted on Allie 2.0 (not refit for 2.1) and plays its most likely move. |
-| `calibrated` | Plays at the strength of humans of `play.rating` at the game's time control, at temperature 1 (the policy's diversity kept), predicting human moves no worse than the policy at 95% in any time control and rating on September games (on July, bullet 2000 is worse with the game halves pooled). One rule per time control, none per rating (`calibration.py`): the move's think time is drawn first, a KL search (best-first on log-odds values, every node read as a game between two 3000-rated players) evaluates the largest of 8, 16, ..., 1024 leaves that fits it and a tenth of the clock (none if 8 do not fit), and the move is sampled from the policy tilted by the searched values, more sharply for stronger players and longer-thought positions, never less than its time control's floor. A search ends 0.3 s before the think time (or at a fifth of the clock) with the tree it has, so no search runs past the drawn think time. Searches run only on the Rust engine; a leaf is priced at `calibration.COST` (6 ms, 16 cores) or at the bot's recent searches' cost when higher (up to 24 ms), so a busy or slower machine searches less and plays weaker than fitted. With `play.think_time` off, only the clock caps the search, which plays stronger. Needs `--extra fast`. Live with Allie 2.0, against rating-matched humans (2,223 games, 2026-10-06 to 10-17), it played 53 ± 8 Elo above its rating in games decided on the board (85 counting opponents who flagged or left; blitz -11, rapid +61, classical +124), so the live bot sets `play.offset = -50`: the rating it plays as, in the header and the tilt, 50 below its opponent's (kept for Allie 2.1 until its own live games measure it). The rule and `behaviour.json` are fitted for Allie 2.1. For Allie 2.0, check out the whole of [commit cad41559](https://github.com/y0mingzhang/allie/tree/cad41559): on this version the bot warns and plays Allie 2.1's rule. |
+| `calibrated` | Allie 2.2S at the strength of humans of `play.rating` at the game's time control. The move's think time is drawn first. The rule says what a tree of each size should save here, in the loss on human moves, and the tree gets the size that pays most at the time control's `price` a position, at least its `floor` for the rating. The search ends 0.1 s before the think time, or at a fifth of the clock, at the size it has by then; if not even 16 positions fit, the policy plays. The move is sampled from the model's distribution with the lookahead's corrections, leaned toward the moves whose values are better by `strength.json`'s terms. |
+| `human` | Allie 2.2: samples a move from the model's distribution for a player of `play.rating`, at `play.temperature` (1 = the model's own distribution). |
+| `strongest` | Plays the likeliest move of a player of `play.rating` (for example 2800), with `play.search` positions looked at first (0: none). |
+
+`rating = "opponent"` mirrors the opponent's rating. `play.offset` is added to it.
 
 - **Think time.** The bot waits for a think time drawn from the model's think-time head: a distribution over
   63 bins, from 0 s to over an hour, given the position, both clocks and both ratings. It is a draw, not
   the average, so the bot plays obvious moves fast and sometimes thinks long, as people do. Human times
-  are measured by the server, so the bot takes the lag off the draw (`play.lag`, 0.3 s: live, Lichess charged the bot 0.33 s per move beyond its own think time). Compute
-  time counts toward the wait. Each side's first move takes 0.5-2 s.
+  are measured by the server, so the bot takes the lag off the draw (`play.lag`, 0.3 s: live, Lichess charged the bot 0.33 s per move
+  beyond its own think time). Compute time counts toward the wait. Each side's first move takes 0.5-2 s.
 - **Clock safety.** The wait never exceeds half of the clock left above a 5 s reserve (a quarter under a
   minute, between the two up to two minutes), plus the increment, and never the clock above the reserve
   itself (the increment arrives only after the move). Live, with a 2.5 s reserve and half the clock, 5% of
   the bot's bullet games flagged: one long think late in the game, then a reserve spent by the lag of the
-  moves at it (0.2-0.3 s a move, 1 s at the 90th percentile). The guard cuts 4% of human moves' times.
+  moves at it (0.2-0.3 s a move, 1 s at the 90th percentile). 4% of human moves take longer than the guard allows.
 - **Resigning.** At each position, the bot resigns with the probability that a human of its rating resigns
   there: on its turn instead of moving, or right after its own move, when the new position shows it is
   lost. The probability is a hazard fitted on held-out human games, from the model's win / draw / loss
   estimate, the ply, the rating, the time control and the clock. It never resigns below the P(loss) under
-  which humans almost never resign (the 5th percentile of their resignations, 0.57), nor before ply 20: 6%
-  of human resignations come earlier, at a median P(loss) of 0.74 (live, the bot resigned at move 3).
+  which humans almost never resign (the 5th percentile of their resignations, 0.63), nor before ply 20: 5%
+  of human resignations come earlier, at a median P(loss) of 0.78 (live, the bot resigned at move 3).
   `play.resign = false` turns it off.
 - **Draws.** It ends games by agreement about as often as humans do in the same situation, by offering a
-  draw with its move (from ply 20). It accepts an offer from ply 30 (83% of human agreements come later)
-  unless it is clearly better: above an expected score of 0.645, where three quarters of human agreements
+  draw with its move (from ply 20). It accepts an offer from ply 30 (79% of human agreements come later)
+  unless it is clearly better: above an expected score of 0.644, where three quarters of human agreements
   happen at or below. The game data show agreements, not offers, so these rules are heuristics. It answers
   an offer only on its turn, before it moves: after its move Lichess has declined the offer, and a yes
   would be an offer of its own. `play.draws = false` turns both off.
-- **Calibration.** `analysis/lichess/human.py` scores the main evaluation's games, fits `behaviour.json` on
-  half of them and checks it on the other half. It then plays the bot against itself in those games'
-  ratings and time controls, and compares its games with the humans'. See "Human-likeness" below.
-- **Modes.** `play.mode` names a function in `engine.MODES`. It chooses the move from `game.position()` and
+- **Modes.** `play.mode` names a function in `engine.MODES`. It chooses the move from `game.position()` and `game.search()` and
   passes it to `game.behave()`, which adds the think time, resignation and draw offer.
 - **Challenges.** `[challenge]` sets the accepted speeds, base times, increments, rated or casual games, humans
   or bots, and games per opponent. Only standard chess from the starting position is accepted. Beyond
@@ -105,54 +111,53 @@ trust_remote_code=True)`, see the model card).
   Lichess's state does not show the bot's move within 3 s, or a reconnect shows the bot still to move (a
   move lost in a Lichess restart), it sends the same move again; a move's POST gives up after 3 tries of
   5 s and reconnects.
+- **A failing engine.** A search that fails leaves the policy's move. A position without any word is tried again, up to 5 times within
+  12 s, then the bot resigns that game. After 5 positions in a row without one, in any games, it takes no more games and ends
+  with its last: whatever runs it should start it again.
 
 ## Human-likeness
 
-Measured for Allie 2.1 on the main evaluation's July 2026 games between two humans with every clock known, 12,159
-games. Coefficients and thresholds come from the even-numbered half; every number below is from the odd half,
-which also guided the choice of the hazard's form, the floor and the acceptance percentile, so it is a
-validation set rather than an untouched holdout.
+`behaviour.json` belongs to one model, as `strength.json` does to one pair of networks. `analysis/lichess/human.py` scores 15,006 rated games
+between humans of June and August 2026, every clock known, none of them trained on; fits the resign and draw hazards and the clock guard on the
+even-numbered half; and checks them on the other. Every number below is from that other half.
 
-**Think time.** Seconds per move, from the think-time head's draws at the human positions, against the
-humans' own times there. The model draws as humans spend.
+**Think time.** Seconds per move: the think-time head's draws at the human positions, under the clock guard, against the
+humans' own times there.
 
 | Positions | Human median | Bot median | Human 90th percentile | Bot 90th percentile |
 |---|---:|---:|---:|---:|
-| bullet | 1 | 1.2 | 4 | 3.8 |
-| blitz | 2 | 2.4 | 11 | 10.8 |
-| rapid | 5 | 4.6 | 23 | 23.6 |
-| classical | 9 | 8.8 | 49 | 49.6 |
-| under 10% of the clock left | 1 | 1.2 | 6 | 5.5 |
-| one legal move | 2 | 2.0 | 8 | 7.9 |
+| bullet | 1 | 1.1 | 4 | 3.5 |
+| blitz | 2 | 2.3 | 10 | 9.8 |
+| rapid | 5 | 4.5 | 23 | 23.2 |
+| classical | 9 | 9.1 | 48 | 47.6 |
+| under 10% of the clock left | 1 | 0.5 | 5 | 4.2 |
+| one legal move | 2 | 1.7 | 7 | 7.5 |
 
-The clock guard cuts 5% of these draws (11% in bullet, 43% with under 10% of the clock left). The rule it
-replaced, which capped every wait at 10% of the clock left, cut 12%, 19% and 54%.
+The clock guard cuts 5% of these draws (12% in bullet, 43% with under 10% of the clock left).
 
-**Resigning.** On the held-out games, humans resign in 22.5% of player-games. Their P(loss) at resignation,
-by the model, is 0.55 at the 5th percentile, 0.86 at the 25th and 0.95 at the median; 87% resign on their
-own turn. The fitted hazard, sampled along the same games, resigns at P(loss) 0.67 / 0.86 / 0.95 (5th, 25th,
-median), in 14% of player-games. The previous rule resigned
-only at P(loss) 0.97 / 0.98 / 0.99, about 16 plies later than humans. Like a human, the hazard sometimes
-resigns a game that could still have been saved: for 1.2% of player-games, against 0.1% for the previous rule.
+**Resigning.** Humans resign in 23.3% of player-games. Their P(loss) at resignation, by the model, is 0.62 at the 5th percentile, 0.89 at
+the 25th and 0.97 at the median; 89% resign on their own turn. The fitted hazard, sampled along the same games, resigns at P(loss) 0.73 /
+0.89 / 0.96, in 13% of player-games; in 1.0% of them the player had not lost. On Allie 2.2's word, Allie 2.1's hazard would resign 16 to 28%
+too often at every P(loss) above 0.7, so it was fitted again.
 
-**Whole games.** 400 games of the bot against itself, 25 per format and rating band, in held-out games'
-ratings and time controls. Clocks are virtual, and each move costs its think time (at least 0.05 s of
-compute) plus 0.1 s of lag. Endings, bot (human):
+**Whole games.** 382 games of the bot against itself in `calibrated` mode, 25 per format and rating band (7 in classical from 2400), in the
+ratings and time controls of games of the other half. Clocks are virtual, and each move costs its think time plus 0.3 s of lag. They were
+played on the reference, with a stand-in for the final lookahead and strength constants. Endings, bot (human):
 
 | Format | Mate | Resignation | Flag | Draw |
 |---|---:|---:|---:|---:|
-| bullet | 39% (25%) | 30% (24%) | 27% (50%) | 4% (1%) |
-| blitz | 36% (30%) | 54% (48%) | 1% (18%) | 9% (4%) |
-| rapid | 33% (22%) | 57% (68%) | 1% (6%) | 9% (4%) |
-| classical | 42% (32%) | 51% (52%) | 1% (7%) | 6% (9%) |
+| bullet | 29% (24%) | 33% (30%) | 25% (44%) | 13% (2%) |
+| blitz | 38% (16%) | 51% (47%) | 4% (30%) | 7% (7%) |
+| rapid | 32% (21%) | 63% (51%) | 0% (16%) | 5% (12%) |
+| classical | 39% (34%) | 57% (57%) | 0% (5%) | 4% (4%) |
 
-- **Resignation** happens about as often as in human games, within 11 points, and 3-15% of the bot's
-  resignations come right after its own move, against 13% for humans.
-- **Flags** are much rarer than between humans: the bot falls into time trouble less often, and the guard
-  limits how long it thinks with little time left. It still flags: in 12 of the 100 bullet games, a bot
-  flagged while the model did not count it as losing.
-- **Draws** include repetition, stalemate and insufficient material. The bot agrees to draws in up to 1% of
-  games, against 0-4% for humans, and reaches as many or more draws by rule.
+- **Resignation** happens about as often as in human games, within 12 points, and 6-21% of the bot's
+  resignations come right after its own move, against 11% for humans.
+- **Flags** are rarer than between humans: the guard limits how long the bot thinks with little time left. Won games that a human would
+  flag in are played out, so more of them end in mate. In 7 of the 100 bullet games a bot flagged while the model did not count it as losing.
+- **Game length** and the time per move are the humans': medians of 82 / 70 / 73 / 64 plies against 64 / 70 / 76 / 63, and in every format the
+  25th, 50th, 75th and 90th percentiles of seconds per move are within a second, or a tenth, of theirs.
+- The lookahead was used on 9% of the moves in bullet, 35% in blitz, 43% in rapid and 44% in classical.
 
 ## Chat
 
@@ -241,83 +246,34 @@ involved.
 
 ## Cost and accuracy
 
-**Speed and memory.** One cached step, the time a move takes once the opponent's move arrives (median of 35
-steps of a game, `analysis/lichess/speed.py`). The bot appends its own move while the opponent thinks, so
-each decision reads one new token; a step of 16 games reads one token for each. CPU: int8 weights, the
-Rust engine (the default) unless noted. Memory: the process's resident size, 11.8 GB with 64 games in int8. On a
-GPU, the weights. Allie 2.0 takes 10.4 ms per move on the EPYC 7763 with 12 threads, in 6.4 GB, against Allie 2.1's
-14.3 ms in 9.8 GB, measured alongside each other on the same node.
+**Time of a move.** int8 weights, 12 threads on one socket of an AMD EPYC 7763: 1.8 ms to read a position (3.4 after a pause), then 29 ms
+for a search of 32 positions, 98 ms for 128 and 180 ms for 256. Four games that all search at once wait 0.1 s for 32 positions and 0.3 s for
+128. The memory is 1 GB, 2.4 at most with 40 games (`analysis/lichess/engine_speed.py`; `allie-bot bench` for whole decisions). With the same
+threads on two sockets a position takes 3.1 to 3.8 ms, 8 to 10 after a pause, and a search a fifth longer: ask Slurm for
+`--cores-per-socket=16`. The engine's threads are pinned and wait for each other all the time, so another busy process on their CPUs makes
+moves 10 to 100 times slower: one bot to a set of CPUs. On a busy GPU node the kernel now and then keeps one of them from its CPU for 0.2 to
+0.5 s, and a search then ends that much late; the clock's reserve covers it.
 
-| Device | Threads | 1 game: ms per move | 16 games: ms per step | 64 games: ms per step | Memory |
-|---|---:|---:|---:|---:|---:|
-| AMD EPYC 9755 (Zen 5, AVX-512) | 8 | 10.1 | 54 (300 moves/s) | 161 | 9.8 GB |
-| AMD EPYC 9755 | 32 | 10.0 | 41 (390 moves/s) | 111 (580 moves/s) | 9.8 GB |
-| AMD EPYC 9755, PyTorch reference (`backend = "torch"`) | 8 | 25.3 | 231 | | 9.8 GB |
-| AMD EPYC 9755, AVX2 only (`ALLIE_RUST_ISA=avx2`) | 4 / 8 | 17.1 / 10.8 | 147 / 80 | | 9.8 GB |
-| AMD EPYC 9354 (Zen 4, AVX-512) | 8 / 16 / 32 | 12.2 / 9.9 / 9.3 | 86 / 63 / 51 | 275 / 204 / 155 | 9.8 GB |
-| AMD EPYC 7763 (Zen 3, AVX2) | 8 / 16 | 18.7 / 11.9 | 152 / 82 | 537 / 272 | 9.8 GB |
-| AMD EPYC 7763, PyTorch reference | 16 | 76.8 | 776 | | 9.8 GB |
-| AMD EPYC 9755, BF16 weights | 16 | 17.2 | 71 | | 18 GB |
-| GPU (NVIDIA RTX A6000), CUDA graphs, BF16 | | 10.2 | 36 | | 18 GB |
-| GPU (RTX A6000), PyTorch reference | | 24.6 | 95 | | 18 GB |
+**Against the reference.** On 2,416 positions of real games the engine's move probabilities are off by 0.0002 on average after a search (at most
+0.02), with the same weights, and its loss on the human moves is the same within 0.05 thousandths of a nat. One tree in five has some
+positions in another order, where two lines are worth the same to within rounding; the reference does that too, from a CPU to a GPU.
 
-- **Threads.** The default is PyTorch's thread count within one NUMA node (socket), pinned one per core and
-  spread over the node's caches, with the weights moved to that node. One game reads 1.29 GB of weights a
-  move, so it is bound by memory bandwidth: speed rises with threads until about 130-140 GB/s
-  (`analysis/lichess/speed.py` prints the GB/s it reaches). A laptop or desktop streams 50-100 GB/s: we
-  estimate 20-35 ms a move with 6-8 cores, untested. Threads on two sockets are slower
-  than on one.
-- **Batching.** Games in one step share each expert's weights: on CPU, 16 games cost 4 to 8 times one
-  game and 64 games 11 to 29 times (fewer threads: more), so a bot with many games should batch them, as
-  `allie-bot` does.
-- **Kernels.** The engine picks AVX-512, AVX2 or scalar kernels at run time (`ALLIE_RUST_ISA` forces one);
-  without the engine installed the model runs the PyTorch reference, with a warning. `ALLIE_NUMA=0` leaves
-  the weights' memory where it is.
-- **Search.** The searches run in the engine too: tree, leaf evaluations and their batching, with no Python
-  per leaf. A KL search leaf costs about 5-6.5 ms with Allie 2.1 on a 16-core EPYC 7763 when one game
-  searches, and about 15 ms each when three games search at once (Allie 2.0: 3-4 ms and 9 ms).
-- **First move.** It also reads the 11-token header.
-- **How.** The Rust engine runs a whole step (input embedding, board CNN, 24 blocks, head) in one call on a
-  pool of threads that stays alive between steps. Matrices are read in place, int8 rows
-  widened to FP32 as they stream from memory, one row after another; the matrices of a step are split into
-  chunks that threads take as they come free, with a barrier between phases (6 a block for one game). A
-  step's tokens are grouped by expert, so each expert is read once however many games route to it. One
-  server thread owns the engine and merges every caller's work (games' moves, search leaves) into steps. On GPU,
-  steps that add one token to each game replay a CUDA graph of `model.py`'s forward, captured once per batch
-  size and attention span, with each game's cache a slot of one pool. `backend = "torch"` runs `model.py`
-  itself, the reference everything is checked against.
+**int8.** On 105,927 moves of 1,500 whole games the int8 weights change the loss by -0.014 +- 0.021 thousandths of a nat against BF16
+(in the reference). Their rounding is fitted to what the matrices see in other games.
 
-**Accuracy.** `analysis/lichess/parity.py` scores 5,000 positions of the Maia-3 blitz benchmark, 1,250 per
-rating band, against the training code's scores of the same model (the training forward on a GPU), here the
-released Allie 2.1. With `--decode`, each position is reached as live play reaches it: the game so far in one
-step, then its last move as a cached step. The port is not bitwise identical, because floating-point sums run
-in a different order. Every setting scores within 0.0025 nats of the training code, slightly below it. 95%
-intervals are bootstrapped over games.
-
-| Setting | CE minus the training code's (nats) | Top-1 (training code: 59.24%) |
-|---|---:|---:|
-| CPU, int8, one game (the default) | −0.0010 [−0.0021, +0.0002] | 59.50% |
-| CPU, int8, 16 games in one step | −0.0011 [−0.0022, +0.0000] | 59.52% |
-| CPU, BF16, one game | −0.0015 [−0.0023, −0.0006] | 59.56% |
-| GPU, BF16, one game (CUDA graphs, the default) | −0.0013 [−0.0022, −0.0005] | 59.56% |
-| PyTorch reference, GPU, BF16, one game | −0.0016 [−0.0025, −0.0007] | 59.52% |
-
-- **Fast against the reference** (CPU BF16 against the GPU reference): +0.0002 nats. A position's largest change
-  in any move's probability is 0.003 on average and 0.04 at most, and the top move agrees on 99.6% of positions.
-  16 games in one step against one at a time: −0.0002, the top move agrees on 99.8%. On GPU, CUDA graphs against
-  the eager reference: +0.0003, 99.6%.
-- **int8 against BF16**, on the same positions: +0.0005 nats on the CPU kernels; the top move agrees on 99.4% of
-  positions. We allowed 0.002 for the CPU default; `int8 = false` keeps BF16.
+**Time for the search.** The drawn think time is too short for a search of 0.3 s in 17% of the moves that should have one in bullet, 9% in
+blitz, 4% in rapid and 1% in classical. Those play the policy: by the rule's own estimate that gives up 0.1 to 0.3 of the 0.5 to 10
+thousandths of a nat that the lookahead saves there.
 
 ## Offline testing
 
 - `pytest tests/lichess` runs the unit tests on a small random model and a local mock of the Bot API
-  (`mock.py`). They cover challenge rules, full games, reconnects, rate limits, draw offers, resignation,
-  takebacks, clock features against the training data loader, board states against the native encoder, and
-  the Rust engine and its searches against the PyTorch reference and allie.search.
-- `allie-bot selfplay --config my-bot.toml --games 4` plays the real model against itself through the mock
+  (`mock.py`). They cover challenge rules, full games, reconnects, a killed process, rate limits, draw offers, resignation,
+  takebacks, clock features against the training data loader, and board states against the native encoder.
+- `allie-bot selfplay --config my-bot.toml --games 4` plays the real networks against themselves through the mock
   server. `--opponent random` plays a random mover instead. Every move goes through the full protocol, and the
   server checks it.
-- `allie-bot bench --config my-bot.toml` measures the time per move.
-- `python analysis/lichess/parity.py --model exports/allie-2.1` scores the bot's model on the Maia-3 benchmark
-  positions against the training forward's scores (needs `ALLIE_DATA`).
+- `python analysis/lichess/soak.py my-bot.toml OUT --kill 120` has two bots, each its own process, play in every time control at once, and
+  kills one of them every two minutes.
+- `allie-bot bench --config my-bot.toml` measures the time per move, by the size of its search.
+- `python analysis/lichess/parity.py` compares an engine's every output with the reference's on 2,416 positions.

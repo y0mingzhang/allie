@@ -1,155 +1,113 @@
-"""Human think times, resignations, draws and flags against Allie 2.0's heads, on held-out games.
+"""When humans think, resign, agree to draws and flag, against Allie 2.2's heads, on June and August 2026 games that it was not trained on
+(allie.testtime.games): behind allie.lichess.behaviour and its behaviour.json.
 
-    python analysis/lichess/human.py score --model DIR --out DIR   # GPU: heads at every position
-    python analysis/lichess/human.py fit --data DIR                  # CPU: hazards and comparisons
+    python analysis/lichess/human.py score --model DIR --out DIR     # a GPU: the heads at every position of the games
+    python analysis/lichess/human.py fit --data DIR                  # the hazards, on half of the games; how they and the old ones do on the others
+    python analysis/lichess/human.py simulate --model DIR --data DIR --out FILE    # the bot against itself in the others' settings
+    python analysis/lichess/human.py compare --data DIR --sim FILE                 # its games against theirs
 
-Games: the main evaluation's (July 2026, never trained on; its build already left out the dev and
-test splits, which nothing here opens), found in data-v1 by token hash; both players human, every
-clock known, ended normally or on time. Up to --per-cell games per format x average-Elo band.
+Games: between two humans, rated, every clock known, up to --per-cell per format x average-Elo band.
 """
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import chess
 import numpy as np
 import pyarrow.parquet as pq
-import torch
 
-from allie.data import mix as cm
-from allie.data.store import hash64
-from allie.data.vocab import BOS, TERM_NORMAL, TERM_OTHER
-from allie.eval import build as ev
-from allie.lichess.model import Cache, Model, step
-from allie.lichess.tokens import HEADER, MOVES, START, advance, features
+from allie import paths
+from allie.lichess.strength import FORMS as NAMES
+from allie.lichess.tokens import BOS, HEADER, MOVE_START, MOVES, SECONDS, SECONDS_ID, features
 
-TIME, WDL = slice(2350, 2413), slice(2413, 2416)
-CENTRES = np.r_[np.arange(16), 16 * np.exp(np.arange(47) / 7.06)]
-FORMATS = ["bullet", "blitz", "rapid", "classical"]
-BANDS = ["<1400", "1400-2000", "2000-2400", ">=2400"]
+MONTHS = [paths.DATA / "data-v1" / m for m in ("2026-06", "2026-08")]
+GAMES = paths.DATA / "lookahead/games.npz"
+BANDS = (1400, 2000, 2400)
 
 
-def eval_games():
-    """The token hashes (data.store.hash64) of the complete games in the main evaluation's
-    rows, which its build already cleared of the dev and test splits."""
-    with np.load(ev.OUT / "strat.npz") as z:
-        rows = z["rows"].astype(np.int64)
-    hashes = set()
-    for r in rows:
-        start = np.flatnonzero((r == BOS) & (np.r_[r[1:], BOS] != BOS))
-        for a in start:
-            end = np.flatnonzero((r[a:] == TERM_NORMAL) | (r[a:] == TERM_OTHER))
-            if len(end):  # games cut at the row's end have no termination token: skipped
-                hashes.add(hash64(r[a : a + end[0] + 1]))
-    return hashes
+def stored(hashes):
+    """Of games by data.store.hash64 of their tokens: their clocks, termination and final state, as the store has them."""
+    from allie.data import mix
+
+    def read(path):
+        hit = np.flatnonzero(np.isin(pq.read_table(path, columns=["token_hash"])["token_hash"].to_numpy(), hashes))
+        t = pq.read_table(path, columns=["token_hash", "clocks", "termination", "end"]).take(hit) if len(hit) else None
+        return t.to_pylist() if t else []
+
+    shards = [m / b["shards"][-1] for m in MONTHS for b in mix.listed(m)]
+    with ThreadPoolExecutor(6) as ex:
+        return {r["token_hash"]: r for rows in ex.map(read, shards) for r in rows}
 
 
-def select(per_cell, per_bucket=None):
-    """The evaluation's games between two humans, with every clock, ended normally or on time:
-    up to per_cell per format x average-Elo band."""
-    want = eval_games()
-    buckets = [b for b in json.loads((ev.MONTH / "buckets.json").read_text())
-               if 1 <= b["code"] // 10000 - 1 <= 4]  # fmt: skip
-    cols = cm.COLUMNS + ["clocks", "token_hash", "result", "site", "end"]
+def select(per_cell):
+    """Up to per_cell games per format x average-Elo band, ended normally or on time: tokens and clock features without the final token."""
+    from allie.data.store import hash64
+
+    with np.load(GAMES) as z:
+        g = {k: z[k] for k in z.files}
+    start, base = np.r_[0, g["ends"][:-1]], {SECONDS_ID[s]: s for s in SECONDS}
+    fmt, band = g["cell"].max(1) // 4, np.searchsorted(BANDS, g["elo"].mean(1), side="right")
+    ok = (g["cell"] >= 0).all(1) & (g["result"] < 3) & (g["ends"] - start >= HEADER + 5)
     picked, counts = [], np.zeros((4, 4), int)
-    for b in buckets:
-        f = b["code"] // 10000 - 2
-        for shard in b["shards"]:
-            h = pq.read_table(ev.MONTH / shard, columns=["token_hash"]).column("token_hash").to_numpy()
-            hit = np.flatnonzero(np.isin(h, np.fromiter(want, np.uint64)))
-            if not len(hit):
-                continue
-            t = pq.read_table(ev.MONTH / shard, columns=cols).take(hit)
-            g = cm.Games(t, clock=True, aux=True)
-            site, end = t.column("site").to_pylist(), t.column("end").to_numpy()
-            for i in range(len(hit)):
-                moves = g.off[i + 1] - g.off[i]
-                c = g.cval[g.coff[i] : g.coff[i + 1]]
-                band = int(np.searchsorted(ev.UPPER, (g.welo[i] + g.belo[i]) // 2, side="right"))
-                if not (not g.wbot[i] and not g.bbot[i] and g.base[i] > 0 and len(c) == moves
-                        and g.term[i] in (0, 1) and g.result[i] in (0, 1, 2) and 4 <= moves <= 1000
-                        and counts[f, band] < per_cell):  # fmt: skip
-                    continue
-                toks, _ = g.tokens(i, True, True)
-                picked.append(dict(
-                    site=site[i], fmt=f, band=band, welo=int(g.welo[i]), belo=int(g.belo[i]),
-                    base=int(g.base[i]), inc=int(g.inc[i]), term=int(g.term[i]),
-                    result=int(g.result[i]), end=int(end[i]), tokens=toks[:-1].astype(np.int64),
-                    clocks=c.astype(np.int64),
-                ))  # fmt: skip
-                counts[f, band] += 1
-    return picked, counts
-
-
-def feats(g):
-    """Clock features of every position, the one after the last move included."""
-    n, f = len(g["tokens"]) - HEADER, features
-    head = [[-1] * 3] * (HEADER - 1)
-    return head + [f(k, g["base"], g["inc"], g["clocks"].tolist()) for k in range(n + 1)]
-
-
-def boards(tokens):
-    b = [START] * HEADER
-    for t in tokens[HEADER:]:
-        b.append(advance(b[-1], int(t)))
-    return np.frombuffer(b"".join(b), np.uint8).reshape(-1, 68)
+    for i in np.flatnonzero(ok):  # in random order already
+        t = g["tokens"][start[i] : g["ends"][i]]
+        if counts[fmt[i], band[i]] == per_cell or not base.get(int(t[1])) or t[-1] < BOS - 2:
+            continue
+        counts[fmt[i], band[i]] += 1
+        picked.append(dict(
+            id=i, fmt=fmt[i], band=band[i], welo=g["elo"][i, 0], belo=g["elo"][i, 1], base=base[int(t[1])], inc=max(g["inc"][i], 0),
+            result=g["result"][i], hash=hash64(t), tokens=t[:-1], feats=g["feats"][start[i] : g["ends"][i] - 1],
+        ))  # fmt: skip
+    more, games = stored(np.array([p["hash"] for p in picked], np.uint64)), []
+    for p in picked:
+        r, n = more[p.pop("hash")], len(p["tokens"]) - HEADER
+        if r["termination"] > 1 or r["clocks"] is None or len(r["clocks"]) != n or min(r["clocks"]) < 0:
+            continue
+        p["feats"][-1] = features(n, p["base"], p["inc"], r["clocks"])  # the store's has none after the last move
+        games.append(p | dict(term=r["termination"], end=r["end"], clocks=np.array(r["clocks"])))
+    return games, np.bincount([4 * p["fmt"] + p["band"] for p in games], minlength=16).reshape(4, 4)
 
 
 def score(a):
+    import torch
+
+    from allie.lichess.reference import TIME, WDL, Reference
+
     games, counts = select(a.per_cell)
     print("games per format x band", counts.tolist(), flush=True)
-    if a.threads:
-        torch.set_num_threads(a.threads)
-    m = Model(a.model, a.device, torch.bfloat16, int8=a.int8, backend="torch")
+    ref = Reference(Path(a.model) / "model.safetensors", device="cuda" if torch.cuda.is_available() else "cpu")
     out = {k: [] for k in ("game", "k", "wdl", "time", "legal")}
-    lo = 0
-    while lo < len(games):
-        hi, total = lo, 0
-        while hi < len(games) and (hi == lo or total + len(games[hi]["tokens"]) <= a.tokens):
-            total += len(games[hi]["tokens"])
-            hi += 1
-        items = [(Cache(m, len(g["tokens"])), torch.as_tensor(g["tokens"]),
-                  torch.as_tensor(feats(g), dtype=torch.float32), torch.as_tensor(boards(g["tokens"])))
-                 for g in games[lo:hi]]  # fmt: skip
-        z = step(m, items, every=True).float()
-        at = 0
-        for j, g in zip(range(lo, hi), games[lo:hi]):
-            n = len(g["tokens"]) - HEADER  # moves; positions predicting move k = 0..n
-            zz = z[at + HEADER - 1 : at + len(g["tokens"])]
-            at += len(g["tokens"])
-            board, legal = chess.Board(), []
-            for t in g["tokens"][HEADER:]:
-                legal.append(board.legal_moves.count())
-                board.push_uci(MOVES[t - 378])
+    for j, g in enumerate(games):
+        with torch.no_grad():
+            z = ref.read(g["tokens"].tolist(), g["feats"].tolist(), room=0).every
+        board, legal = chess.Board(), []
+        for t in g["tokens"][HEADER:]:
             legal.append(board.legal_moves.count())
-            out["game"].append(np.full(n + 1, j))
-            out["k"].append(np.arange(n + 1))
-            out["wdl"].append(torch.softmax(zz[:, WDL], -1).cpu().numpy())
-            out["time"].append(torch.softmax(zz[:, TIME], -1).half().cpu().numpy())
-            out["legal"].append(np.array(legal))
-        lo = hi
-        print(f"{hi} / {len(games)} games", flush=True)
+            board.push_uci(MOVES[t - MOVE_START])
+        legal.append(board.legal_moves.count())
+        assert len(z) == len(legal)
+        out["game"].append(np.full(len(z), j))
+        out["k"].append(np.arange(len(z)))
+        out["wdl"].append(z[:, WDL].softmax(-1).cpu().numpy())
+        out["time"].append(z[:, TIME].softmax(-1).half().cpu().numpy())
+        out["legal"].append(np.array(legal))
+        if j % 500 == 0:
+            print(f"{j} / {len(games)} games", flush=True)
     path = Path(a.out)
     path.mkdir(parents=True, exist_ok=True)
     np.savez(path / "positions.npz", **{k: np.concatenate(v) for k, v in out.items()})
-    keys = ("fmt", "band", "welo", "belo", "base", "inc", "term", "result", "end")
-    off = np.cumsum([0] + [len(g["clocks"]) for g in games])
-    np.savez(path / "games.npz", **{k: np.array([g[k] for g in games]) for k in keys},
-             clocks=np.concatenate([g["clocks"] for g in games]), clock_offsets=off,
-             site=np.array([g["site"] for g in games]))  # fmt: skip
+    keys = ("id", "fmt", "band", "welo", "belo", "base", "inc", "term", "result", "end")
+    np.savez(path / "games.npz", **{k: np.array([g[k] for g in games]) for k in keys}, clocks=np.concatenate([g["clocks"] for g in games]),
+             clock_offsets=np.cumsum([0] + [len(g["clocks"]) for g in games]), model=ref.config["model_sha256"])  # fmt: skip
 
 
 def simulate(a):
-    """Allie against itself in held-out games' settings (both ratings, the time control), with
-    virtual clocks: a move costs max(think, --compute) + --lag seconds (live, the think time
-    includes compute; network and server lag come on top)."""
-    import threading
-
+    """Allie against itself in the check half's settings (both ratings, the time control), with virtual clocks: a move costs
+    max(think, --compute) + --lag seconds (live, the think time includes compute; network and server lag come on top)."""
     from allie.lichess.engine import Engine, Game, Play
 
-    if a.threads:
-        torch.set_num_threads(a.threads)
     G = dict(np.load(Path(a.data) / "games.npz"))
     rng = np.random.default_rng(a.seed)
     pick = []
@@ -157,37 +115,33 @@ def simulate(a):
         for b in range(4):
             idx = np.flatnonzero((G["fmt"] == f) & (G["band"] == b) & (np.arange(len(G["fmt"])) % 2 == 1))
             pick += rng.choice(idx, min(a.per_cell, len(idx)), replace=False).tolist()
-    engine = Engine(Model(a.model, a.device, torch.bfloat16, int8=a.device == "cpu"))
-    play = Play(rating=0, lag=a.lag)
-    done = []
-    speed = {0: "bullet", 1: "blitz", 2: "rapid", 3: "classical"}
-    out = [None] * len(pick)
+    engine = Engine.load(a.model, threads=a.threads, backend=a.backend)
+    assert engine.constants or a.mode != "calibrated", "no strength.json beside the networks"
+    play = Play(mode=a.mode, rating=0, lag=a.lag)
 
     def one(j, i):
         base, inc = int(G["base"][i]), int(G["inc"][i])
-        game = Game(engine, int(G["welo"][i]), int(G["belo"][i]), base, inc, speed[int(G["fmt"][i])], seed=j)
-        board, moves, clock, spent = chess.Board(), [], [float(base)] * 2, []
-        kind, loser, how, last = None, -1, None, None
+        game = Game(engine, int(G["welo"][i]), int(G["belo"][i]), base, inc, NAMES[G["fmt"][i]], seed=j)
+        moves, clock, spent, sizes = [], [float(base)] * 2, [], []
+        kind, loser, how = None, -1, None
         while kind is None:
             side = len(moves) % 2
-            d = game.decide(play, None, clock[side])
-            last = d.wdl
+            d = game.decide(play, clock[side])
+            sizes.append(d.searched)
             if d.resign:
                 kind, loser, how = "resign", side, "on turn"
                 break
-            cost = max(d.think, a.compute) + a.lag
-            spent.append(cost)
+            spent.append(max(d.think, a.compute) + a.lag)
             if len(moves) >= 2:
-                clock[side] -= cost
+                clock[side] -= spent[-1]
                 if clock[side] < 0:
-                    bare = board.has_insufficient_material(side == 1)  # the opponent's colour
+                    bare = game.board.has_insufficient_material(side == 1)  # the opponent's colour
                     kind, loser = ("flag-draw", -1) if bare else ("flag", side)
                     break
                 clock[side] += inc
-            board.push_uci(d.move)
             moves.append(d.move)
-            game.update(moves, clock[0], clock[1])
-            o = board.outcome(claim_draw=True)
+            game.update(moves, *clock)
+            o = game.board.outcome(claim_draw=True)
             if o:
                 kind = "mate" if o.termination == chess.Termination.CHECKMATE else "draw-rule"
                 loser = -1 if o.winner is None else int(o.winner)  # winner True = white: loser 1
@@ -197,36 +151,12 @@ def simulate(a):
                 kind, loser, how = "resign", side, "after own move"
             elif len(moves) >= 400:
                 kind = "draw-rule"
-        out[j] = dict(game=int(i), fmt=int(G["fmt"][i]), band=int(G["band"][i]), kind=kind,
-                      loser=loser, how=how, plies=len(moves), spent=spent, clock=clock,
-                      loss_at_end=last[2])  # fmt: skip
+        print(f"game {j} of {len(pick)}: {NAMES[G['fmt'][i]]}, {kind}, {len(moves)} plies", flush=True)
+        return dict(game=int(i), fmt=int(G["fmt"][i]), band=int(G["band"][i]), kind=kind, loser=loser, how=how, plies=len(moves),
+                    spent=spent, clock=clock, loss_at_end=d.wdl[2], sizes=sizes)  # fmt: skip
 
-    jobs, errors = list(enumerate(pick)), []
-    lock = threading.Lock()
-
-    def worker():
-        while True:
-            with lock:
-                if not jobs or errors:
-                    return
-                j, i = jobs.pop()
-            try:
-                one(j, i)
-            except Exception as e:  # noqa: BLE001 - reported below, the run fails
-                errors.append(repr(e))
-            with lock:
-                done.append(j)
-                if len(done) % 20 == 0:
-                    print(f"{len(done)} / {len(pick)} games", flush=True)
-
-    threads = [threading.Thread(target=worker) for _ in range(a.concurrent)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    engine.close()
-    if errors or any(o is None for o in out):
-        raise RuntimeError(f"simulation failed: {errors[:3]}")
+    with ThreadPoolExecutor(a.concurrent) as ex:
+        out = list(ex.map(one, range(len(pick)), pick))
     Path(a.out).write_text(json.dumps(out) + "\n")
 
 
@@ -318,7 +248,7 @@ def risk_set(P):
 KNOTS = (0.5, 0.7, 0.85, 0.95, 0.99, 0.999)
 # no resignation before ply 20 (6% of human resignations, at a median P(loss) of 0.74), no agreed draw before
 # ply 30 (17% of human agreements): early ones read as a bot giving up or as an exploitable one
-RESIGN_PLY, ACCEPT_PLY = 20, 30
+RESIGN_PLY, OFFER_PLY, ACCEPT_PLY = 20, 20, 30
 
 
 def design(R, knots=None):
@@ -343,32 +273,25 @@ def first(key, order, fire):
     return out
 
 
-def resignations(R, rows, h, floor, rng):
-    """Where each rule would make each player of the held-out human games resign: the fitted
-    hazard (sampled), the bot's previous rule (P(loss) >= 0.97 on 3 own turns in a row, from
-    ply 20) and the original Allie's (from ply 2; its resign token is approximated by an
-    expected score under 0.05)."""
+def resignations(R, rows, rules, rng):
+    """Where each rule, a resignation probability a row, would make each player of these rows' games resign: its row, -1 for never."""
     key = R["game"][rows] * 2 + R["side"][rows]
     order = rows[np.lexsort((1 - R["on"][rows], R["k"][rows], key))]
-    key_o = R["game"][order] * 2 + R["side"][order]
-    w, d, loss = R["wdl"][order].T
-    turn = R["on"][order] == 1
-    bad = turn & (loss >= 0.97) & (R["k"][order] >= 20)
-    run = np.zeros(len(order), int)
-    last = {}
-    for i in np.flatnonzero(turn):  # consecutive own turns, per player
-        prev = last.get(key_o[i])
-        run[i] = (run[prev] + 1 if prev is not None and bad[prev] else 1) if bad[i] else 0
-        last[key_o[i]] = i
-    hazard = np.where((loss >= floor) & (R["k"][order] >= RESIGN_PLY), h[order], 0.0)
-    keys = np.full(R["game"].max() * 2 + 2, -1)
-    keys[key_o] = 1
-    fire = dict(
-        calibrated=rng.random(len(order)) < hazard,
-        before=run >= 3,
-        original=turn & (w + d / 2 < 0.05),
-    )
-    return key_o, order, {name: first(key_o, np.arange(len(order)), f) for name, f in fire.items()}
+    key = R["game"][order] * 2 + R["side"][order]
+    draw = rng.random(len(order))
+    return key, order, {name: first(key, np.arange(len(order)), draw < h[order]) for name, h in rules.items()}
+
+
+def hazard(x, rule, loss, k):
+    """behaviour.resign's or offer_draw's, by rows."""
+    h = 1 / (1 + np.exp(-np.clip(x @ np.array(rule["coef"]), -50, 50)))
+    return np.where((loss >= rule.get("floor", 0)) & (k >= rule["min_ply"]), h, 0.0)
+
+
+def surprise(h, y):
+    """Minus the log-likelihood of the events y (nats a thousand rows), where h isn't 0."""
+    h, y = np.clip(h[h > 0], 1e-9, 1 - 1e-9), y[h > 0]
+    return round(float(-1e3 * np.mean(np.where(y > 0, np.log(h), np.log1p(-h)))), 3)
 
 
 def fit(a):
@@ -377,16 +300,19 @@ def fit(a):
     P, G = load(a.data)
     rng = np.random.default_rng(0)
     n, loser, kind = outcomes(G)
-    fit_half, check_half = 0, 1
-    report = {"games": int(len(n)), "positions": int(len(P["k"])),
-              "split": "coefficients and thresholds fitted on even game ids; the odd ones validate, and informed the choice of the hazard's form, floor and acceptance percentile"}  # fmt: skip
-    hold = np.arange(len(n)) % 2 == check_half
-    report["endings (held-out human games)"] = {
-        FORMATS[f]: {KINDS[i]: round(float(np.mean(kind[hold & (G["fmt"] == f)] == i)), 3) for i in range(6)}
+    old, FIT, CHECK = json.loads(Path(a.old).read_text()), 0, 1
+    report = {
+        "games": len(n),
+        "positions": len(P["k"]),
+        "split": "fitted on even game ids; everything below is of the odd ones",
+    }
+    hold = np.arange(len(n)) % 2 == CHECK
+    report["endings"] = {
+        NAMES[f]: {KINDS[i]: round(float(np.mean(kind[hold & (G["fmt"] == f)] == i)), 3) for i in range(6)}
         for f in range(4)
-    }  # fmt: skip
+    }
 
-    # think time: the head's draws against the human moves
+    # think time: the head's draws against the humans' own times
     played = P["spent"] >= 0
     t = sample_time(P["time"][played], rng)
     s, c = P["spent"][played].astype(float), P["clock"][played].astype(float)
@@ -396,121 +322,98 @@ def fit(a):
     # bullet games, its clock spent by the lag of the moves at the reserve (2026-10-18 audit)
     reserve = 5.0
     ratio = (s - inc) / np.maximum(c - reserve, 1)
-    share = float(np.clip(np.percentile(ratio[half == fit_half], 99.9), 0.1, 0.5))
+    share = float(np.clip(np.percentile(ratio[half == FIT], 99.9), 0.1, 0.5))
     guard = dict(reserve=reserve, share=round(share, 3))
     capped = np.minimum(t, bh.guard(c, inc, **guard))
-    old = np.minimum(t, 0.1 * c)  # before: a draw capped at 10% of the clock left
     strata = {
-        "all": np.ones(len(s), bool), **{FORMATS[f]: P["fmt"][played] == f for f in range(4)},
+        "all": np.ones(len(s), bool), **{NAMES[f]: P["fmt"][played] == f for f in range(4)},
         "plies < 20": P["k"][played] < 20, "plies >= 60": P["k"][played] >= 60,
         "clock < 10% of base": c < 0.1 * P["base"][played], "one legal move": P["legal"][played] == 1,
     }  # fmt: skip
     report["think"] = {
-        name: dict(n=int((m & (half == check_half)).sum()),
-                   **{k: q(v[m & (half == check_half)]) for k, v in
-                      (("human", s), ("head draw", t), ("before (10% cap)", old), ("after (guard)", capped))},
-                   before_capped=round(float((t > 0.1 * c)[m & (half == check_half)].mean()), 3),
-                   after_capped=round(float((t > capped)[m & (half == check_half)].mean()), 3))
-        for name, m in strata.items()
+        name: dict(n=int(m.sum()), human=q(s[m]), head=q(t[m]), bot=q(capped[m]), cut=round(float((t > capped)[m].mean()), 3))
+        for name, m in ((name, m & (half == CHECK)) for name, m in strata.items())
     }  # fmt: skip
     report["think"]["guard"] = guard | dict(
-        human_moves_over=round(float((s > bh.guard(c, inc, **guard))[half == check_half].mean()), 4)
+        human_moves_over=round(float((s > bh.guard(c, inc, **guard))[half == CHECK].mean()), 4)
     )
 
     # resignation: a discrete-time hazard on both players' opportunities
     R = risk_set(P)
-    X = design(R, KNOTS)
-    for r in rng.choice(len(X), 300, replace=False):  # the engine computes the same features
+    X, y, loss = design(R, KNOTS), R["y"].astype(float), R["wdl"][:, 2]
+    for r in rng.choice(len(X), 300, replace=False):  # the bot computes the same features
         x = bh.resign_features(tuple(R["wdl"][r]), int(R["k"][r]), int(R["elo"][r]), int(R["fmt"][r]),
                                float(R["clock"][r]), float(R["base"][r]), bool(R["on"][r]), KNOTS)  # fmt: skip
         assert np.allclose(x, X[r], atol=1e-5), (x, X[r])
-    y = R["y"].astype(float)
-    tr = R["half"] == fit_half
+    tr, te = R["half"] == FIT, R["half"] == CHECK
     # humans almost never resign below this P(loss) (5th percentile of their resignations):
     # below it, a resignation is mostly a game that could still be saved
-    floor = round(float(np.percentile(R["wdl"][(y == 1) & tr, 2], 5)), 3)
-    coef = logistic(X[tr & (R["wdl"][:, 2] >= floor)], y[tr & (R["wdl"][:, 2] >= floor)])
-    h = 1 / (1 + np.exp(-np.clip(X @ coef, -50, 50)))
-    te = (R["half"] == check_half) & (R["wdl"][:, 2] >= floor)
-    edges = np.percentile(h[te], [0, 50, 80, 90, 95, 98, 99, 99.5, 100])
-    calibration = []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        m = te & (h >= lo) & (h <= hi)
-        calibration.append(
-            dict(predicted=round(float(h[m].mean()), 4), observed=round(float(y[m].mean()), 4), n=int(m.sum()))
-        )
-    rows = np.flatnonzero(R["half"] == check_half)
-    key, order, fired = resignations(R, rows, h, floor, rng)
+    floor = round(float(np.percentile(loss[(y == 1) & tr], 5)), 3)
+    coef = logistic(X[tr & (loss >= floor)], y[tr & (loss >= floor)])
+    resign = dict(coef=coef.round(5).tolist(), floor=floor, knots=list(KNOTS), min_ply=RESIGN_PLY)
+    assert old["resign"]["knots"] == list(KNOTS)
+    rules = {"new": hazard(X, resign, loss, R["k"]), "old": hazard(X, old["resign"], loss, R["k"])}
+    both = te & (rules["new"] > 0) & (rules["old"] > 0)
+    key, order, fired = resignations(R, np.flatnonzero(te), rules, rng)
     players = np.unique(key)
-    lost = np.zeros(key.max() + 1, bool)
+    lost, resigned = np.zeros(key.max() + 1, bool), np.zeros(key.max() + 1, bool)
     lost[key[R["lost"][order]]] = True
-    resigned = np.zeros(key.max() + 1, bool)
     resigned[key[R["y"][order]]] = True
     events = order[R["y"][order]]
-    out = {"humans": dict(players=int(len(players)), resign=round(float(resigned[players].mean()), 3),
-                          on_turn=round(float(R["on"][events].mean()), 3),
-                          loss_at_resign=q(R["wdl"][events, 2], (5, 25, 50)), ply_at_resign=q(R["k"][events], (25, 50, 75)))}  # fmt: skip
+    out = {"humans": dict(players=len(players), resign=round(float(resigned[players].mean()), 3),
+                          on_turn=round(float(R["on"][events].mean()), 3), loss_at_resign=q(loss[events], (5, 25, 50)),
+                          ply_at_resign=q(R["k"][events], (25, 50, 75)))}  # fmt: skip
     for name, f in fired.items():
         ok = f[players] >= 0
         r = order[f[players][ok]]
         out[name] = dict(
-            resign=round(float(ok.mean()), 3),
-            resign_in_games_not_lost=round(float((ok & ~lost[players]).mean()), 4),
-            loss_at_resign=q(R["wdl"][r, 2], (5, 25, 50)), ply_at_resign=q(R["k"][r], (25, 50, 75)),
+            resign=round(float(ok.mean()), 3), resign_in_games_not_lost=round(float((ok & ~lost[players]).mean()), 4),
+            loss_at_resign=q(loss[r], (5, 25, 50)), ply_at_resign=q(R["k"][r], (25, 50, 75)),
         )  # fmt: skip
-    by_loss = []
-    edges = [floor] + [k for k in KNOTS if k > floor] + [1.01]
+    by_loss, edges = [], [floor] + [k for k in KNOTS if k > floor] + [1.01]
     for lo, hi in zip(edges[:-1], edges[1:]):
         for on in (1, 0):
-            m = te & (R["wdl"][:, 2] >= lo) & (R["wdl"][:, 2] < hi) & (R["on"] == on)
+            m = te & (loss >= lo) & (loss < hi) & (R["on"] == on) & (R["k"] >= RESIGN_PLY)
             if m.any():
                 by_loss.append(dict(loss=[lo, hi], on_turn=on, n=int(m.sum()), observed=round(float(y[m].mean()), 4),
-                                    predicted=round(float(h[m].mean()), 4)))  # fmt: skip
-    report["resign"] = dict(floor=floor, coef=coef.round(4).tolist(), calibration=calibration,
-                            calibration_by_loss=by_loss, players=out)  # fmt: skip
+                                    **{k: round(float(h[m].mean()), 4) for k, h in rules.items()}))  # fmt: skip
+    early = (y == 1) & (R["k"] < RESIGN_PLY)
+    report["before"] = dict(resignations=round(float(early.sum() / y.sum()), 3), their_loss=q(loss[early], (50,)))
+    report["resign"] = dict(
+        surprise={k: surprise(h[both], y[both]) for k, h in rules.items()}, by_loss=by_loss, players=out
+    )
 
     # draws: agreements happen on someone's turn; offer and accept rules are heuristics (the data
     # show agreements, not offers or declines)
     turn = (P["k"] < P["n"]) | np.isin(P["kind"], (1, 2, 3))
-    min_ply = 20
-    D = dict(wdl=P["wdl"], k=P["k"], elo=P["elo"], fmt=P["fmt"], clock=P["clock"], base=P["base"],
-             on=np.ones(len(P["k"])))  # fmt: skip
-    XD = design(D)
+    XD = design(P | dict(on=np.ones(len(P["k"]))))
     yd = ((P["kind"] == 3) & (P["k"] == P["n"])).astype(float)
-    dm = turn & (P["k"] >= min_ply)
-    dcoef = logistic(XD[dm & (P["half"] == fit_half)], yd[dm & (P["half"] == fit_half)])
-    hd = 1 / (1 + np.exp(-np.clip(XD @ dcoef, -50, 50)))
-    agreed = yd == 1
-    e = P["wdl"][:, 0] + P["wdl"][:, 1] / 2
-    at = np.maximum(e, 1 - e)[agreed & (P["half"] == fit_half)]
+    dm, e = turn & (P["k"] >= OFFER_PLY), P["wdl"][:, 0] + P["wdl"][:, 1] / 2
+    tr, te = P["half"] == FIT, P["half"] == CHECK
+    dcoef = logistic(XD[dm & tr], yd[dm & tr])
     # three quarters of human agreements happen at or below this expected score for the better side
-    accept = round(float(np.percentile(at, 75)), 3) if len(at) else 0.5
-    dt = dm & (P["half"] == check_half)
-    report["draw"] = dict(accept=accept, expected_score_at_agreement=q(e[agreed & (P["half"] == check_half)], (5, 25, 50, 75, 95)),
-                          agreements_predicted=round(float(hd[dt].sum())), agreements_observed=int(yd[dt].sum()))  # fmt: skip
+    accept = round(float(np.percentile(np.maximum(e, 1 - e)[(yd == 1) & tr], 75)), 3)
+    draw = dict(coef=dcoef.round(5).tolist(), accept=accept, min_ply=OFFER_PLY, accept_min_ply=ACCEPT_PLY)
+    rules, dt = {k: hazard(XD, r, 1, P["k"]) for k, r in (("new", draw), ("old", old["draw"]))}, dm & te
+    report["draw"] = dict(
+        agreements={"observed": int(yd[dt].sum())} | {k: round(float(h[dt].sum())) for k, h in rules.items()},
+        surprise={k: surprise(h[dt], yd[dt]) for k, h in rules.items()},
+        accept={"new": accept, "old": old["draw"]["accept"]},
+        expected_score_at_agreement=q(e[(yd == 1) & te], (5, 25, 50, 75, 95)),
+    )
+
+    report["before"]["agreements"] = round(float((P["k"][yd == 1] < ACCEPT_PLY).mean()), 3)
 
     # flags: how far behind was the player who flagged?
-    flag = (P["kind"] == 2) & (P["k"] == P["n"]) & (P["half"] == check_half)
+    flag = (P["kind"] == 2) & (P["k"] == P["n"]) & te
     side = flag & (P["loser"] == P["mover"])
     report["flag"] = dict(flagger_on_turn=round(float(side.sum() / max(flag.sum(), 1)), 3),
                           flagger_loss=q(P["wdl"][side, 2], (10, 25, 50, 75, 90)))  # fmt: skip
 
-    manifest = json.loads((ev.OUT / "manifest.json").read_text())
-    model = json.loads((Path(a.model) / "config.json").read_text()) if a.model else {}
-    params = dict(
-        resign=dict(coef=coef.round(5).tolist(), floor=floor, knots=list(KNOTS), min_ply=RESIGN_PLY),
-        draw=dict(coef=dcoef.round(5).tolist(), accept=accept, min_ply=min_ply, accept_min_ply=ACCEPT_PLY),
-        guard=guard,
-        provenance=dict(
-            fit="analysis/lichess/human.py fit",
-            games=int(len(n)),
-            fitted_on="even game ids",
-            source="the main evaluation's games (strat-eval-v1, rows sha256 " + manifest["sha256"][:16] + ")",
-            model=model.get("name"),
-            model_sha256=model.get("checkpoint_sha256"),
-            weights=a.weights,
-        ),
-    )
+    source = "rated games of June and August 2026 that Allie 2.2 was not trained on (allie.testtime.games)"
+    params = dict(resign=resign, draw=draw, guard=guard, provenance=dict(
+        fit="analysis/lichess/human.py fit", games=len(n), fitted_on="even game ids", source=source, model_sha256=str(G["model"]),
+    ))  # fmt: skip
     Path(a.params).write_text(json.dumps(params, indent=1) + "\n")
     Path(a.data, "report.json").write_text(json.dumps(report, indent=1) + "\n")
     print(json.dumps(report, indent=1))
@@ -538,13 +441,14 @@ def compare(a):
         hk = kind[idx]
         bk = np.array([KINDS.index(x["kind"]) for x in S])
         res = [x for x in S if x["kind"] == "resign"]
-        out[FORMATS[f]] = dict(
+        out[NAMES[f]] = dict(
             games=len(S),
             endings=dict(human={KINDS[i]: round(float((hk == i).mean()), 3) for i in range(6)},
                          bot={KINDS[i]: round(float((bk == i).mean()), 3) for i in range(6)}),
             plies=dict(human=q(n[idx], (25, 50, 75)), bot=q([x["plies"] for x in S], (25, 50, 75))),
             resign_after_own_move=round(float(np.mean([x["how"] == "after own move" for x in res])), 3) if res else None,
             seconds_per_move=dict(human=q(human_spent, (10, 25, 50, 75, 90, 99)), bot=q(bot_spent, (10, 25, 50, 75, 90, 99))),
+            searched=round(float(np.mean([n > 0 for x in S for n in x["sizes"]])), 3),
             flagged_while_not_losing=sum(x["kind"] == "flag" and x["loss_at_end"] < 0.5 for x in S),
         )  # fmt: skip
     text = json.dumps(out, indent=1)
@@ -553,22 +457,27 @@ def compare(a):
 
 
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("score")
     s.add_argument("--model", required=True)
-    s.add_argument("--device", default="cuda")
     s.add_argument("--out", required=True)
-    s.add_argument("--per-cell", type=int, default=800)
-    s.add_argument("--tokens", type=int, default=8192)
-    s.add_argument("--int8", action="store_true", help="int8 weights, as the bot serves on CPU")
-    s.add_argument("--threads", type=int)
+    s.add_argument("--per-cell", type=int, default=1000)
+    f = sub.add_parser("fit")
+    f.add_argument("--data", required=True)
+    f.add_argument("--params", required=True, help="the new behaviour.json")
+    f.add_argument(
+        "--old",
+        default=str(Path(__file__).parents[2] / "src/allie/lichess/behaviour.json"),
+        help="one to compare it with",
+    )
     m = sub.add_parser("simulate")
     m.add_argument("--model", required=True)
     m.add_argument("--data", required=True)
     m.add_argument("--out", required=True)
-    m.add_argument("--device", default="cpu")
-    m.add_argument("--threads", type=int)
+    m.add_argument("--mode", default="calibrated")
+    m.add_argument("--backend", default="rust")
+    m.add_argument("--threads", type=int, default=0)
     m.add_argument("--formats", default="0,1,2,3")
     m.add_argument("--per-cell", type=int, default=25)
     m.add_argument("--concurrent", type=int, default=4)
@@ -578,16 +487,9 @@ def main():
     c = sub.add_parser("compare")
     c.add_argument("--data", required=True)
     c.add_argument("--sim", required=True)
-    f = sub.add_parser("fit")
-    f.add_argument("--data", required=True)
-    f.add_argument("--params", default=str(Path(__file__).parents[2] / "src/allie/lichess/behaviour.json"))
-    f.add_argument("--model", help="the export the heads came from (provenance)")
-    f.add_argument("--weights", default="int8 (cpu)", help="precision the heads ran in (provenance)")
     a = p.parse_args()
     {"score": score, "fit": fit, "simulate": simulate, "compare": compare}[a.command](a)
 
-
-# ---- fit: everything below reads positions.npz / games.npz on CPU ----------------------------
 
 if __name__ == "__main__":
     main()

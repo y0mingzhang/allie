@@ -16,7 +16,7 @@ from allie.lichess.bot import Bot, Feed
 from allie.lichess.chat import Chat, Chatter, clean, played
 from allie.lichess.client import Lichess
 from allie.lichess.config import Config
-from allie.lichess.engine import Engine, Play
+from allie.lichess.engine import Play
 from allie.lichess.llm import Reply
 from allie.lichess.mock import MockLichess
 
@@ -26,13 +26,6 @@ def wait(cond, timeout=60):
     while not cond():
         assert time.monotonic() < end, "timed out"
         time.sleep(0.02)
-
-
-@pytest.fixture(scope="module")
-def engine(tiny):
-    e = Engine(tiny)
-    yield e
-    e.close()
 
 
 class Model:

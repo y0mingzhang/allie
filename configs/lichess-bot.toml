@@ -1,12 +1,11 @@
-# allie-bot: Allie 2.1 on Lichess. The API token comes from LICHESS_TOKEN, never this file.
+# allie-bot: Allie 2.2 and, with its lookahead, Allie 2.2S on Lichess. The API token comes from LICHESS_TOKEN, never this file.
 # Override any key on the command line: allie-bot play --config this.toml --set play.rating=1800
 
-model = "yimingzhang/allie-2.1"  # Hugging Face repo (downloaded once, 18 GB), or an export directory
-device = "cpu"                # or "cuda"
-dtype = "bfloat16"            # or "float32" (twice the memory; on CPU the PyTorch reference, about 3x slower)
-threads = 8                   # CPU threads (0 = one per core of one socket; more are faster up to memory bandwidth)
-active_experts = 0            # routed experts per token, 0 = all 16; 8 is faster, slightly less accurate
-# int8 = false               # int8 weights are the CPU default (9.8 GB, about 1.8 times as fast); false: BF16
+model = "yimingzhang/allie-2.2"  # a directory or Hugging Face repo with model.safetensors, look.safetensors and strength.json
+look = ""                     # files to use instead of the model's look.safetensors (the lookahead's networks)
+strength = ""                 # and strength.json (how many positions a move gets, how strongly their values count; of these networks)
+threads = 0                   # CPU threads (0 = one per core of one socket)
+backend = "rust"              # or "torch": the PyTorch reference, about 1 s a move, on a GPU if there is one
 url = "https://lichess.org"
 max_games = 4                 # concurrent games; the rest are declined with "later"
 greeting = ""                 # sent to the opponent's chat at the start of each game
@@ -25,12 +24,12 @@ bots = false
 per_user = 1                  # concurrent games with one opponent
 
 [play]
-mode = "human"                # human: sample the policy; strongest: argmax (or search); calibrated: play at
-                              # the strength of humans of the rating (calibration.py); see engine.MODES
+mode = "calibrated"           # calibrated (Allie 2.2S): the strength of humans of the rating, with the lookahead; human (Allie
+                              # 2.2): sample the policy; strongest: the likeliest move; see engine.MODES
 rating = "opponent"           # the bot's Elo in the game header: a number, or "opponent" to mirror it
-offset = 0                    # Elo added to it; live calibrated play (Allie 2.0) was 53 Elo too strong at 0 (README): -50
+offset = 0                    # Elo added to it, should live games show the bot too strong or too weak
 temperature = 1.0             # human mode; 1 is the model's own distribution
-search = 0                    # strongest mode: 0 or 5 / 8 / 25 / 128 coverage-search simulations
+search = 0                    # strongest mode: positions to look at before each move: 0, 16, 24, 32, 48, 64, .. 256
 think_time = true             # wait a think time drawn from the model's think-time head, as a human would
 resign = true                 # resign as often and as late as humans of the bot's rating do (behaviour.json)
 draws = true                  # offer and accept draws as humans do; false: never

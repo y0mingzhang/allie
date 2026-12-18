@@ -1,18 +1,21 @@
 [package]
 name = "allie-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.89"  # AVX-512 intrinsics
-description = "Allie's CPU engine in Rust: the int8 forward, KV caches and the tree searches, for allie.lichess"
+rust-version = "1.89"
+description = "Allie 2.2's CPU engine in Rust: the model, its caches and its lookahead, for allie.lichess"
 license = "MIT"
 
 [lib]
 name = "allie_fast"
 crate-type = ["cdylib", "rlib"]
+doctest = false
 
 [dependencies]
 pyo3 = { version = "0.22", features = ["abi3-py312"] }
 numpy = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 shakmaty = "0.27"
 libc = "0.2"
 
