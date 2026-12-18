@@ -502,7 +502,7 @@
  "projection_strength": 3.0,
  "provenance": {
   "model": "allie-2.0 annealed (results/pretrain/ann-all-p05-t1907, step 1907)",
-  "refit": "budget_policies 128 and 256 refit on this model's dev search outputs (calib_outcal.py with search-bench fit.py's form and optimizer); 5 from /home/yimingz3/src/allie/results/recipe10x/maia3-bench/search/calibration-ann2.json; router, backup, cpuct and old_parameters as /home/yimingz3/src/allie-wt-fasttree2/src/allie/lichess/calibration-allie-2.0.json",
+  "refit": "budget_policies 128 and 256 refit on this model's dev search outputs (calib_outcal.py with search-bench fit.py's form and optimizer); 5 from calibration-ann2.json; router, backup, cpuct and old_parameters as calibration-allie-2.0.json before it",
   "dev": "data/dev.jsonl + data/dev_expert.jsonl (July 2026 blitz, disjoint from strat-eval-v1), 3000 positions per mover band",
   "results": {
    "128": {

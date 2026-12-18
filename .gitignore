@@ -19,5 +19,14 @@ __pycache__/
 *.log
 docs/explainers/*/preview/
 
+# what the steps of README.md and docs/DETAILS.md make
+/allie-2.2/
+/allie-2.2*.json
+/raw/
+/int8/
+/played-*/
+/numbers.json
+/strength.json
+
 # the Rust engine's build directory (rust/allie-fast)
 rust/allie-fast/target/

@@ -609,7 +609,7 @@ def final(root, delta=None, legal=None):
 
 
 class Engine:
-    """allie_fast.Engine's interface (SPEC.md) by Reference, for what is built on it before it is there, and to test against."""
+    """allie_fast.Engine's interface by Reference, to test it against."""
 
     def __init__(self, model, look=None, threads=0, device="cpu"):
         self.ref = Reference(model, look, device)

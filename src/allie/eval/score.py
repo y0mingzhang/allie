@@ -7,9 +7,9 @@ strat         CE per format x mover-Elo cell (16), their macro, the >= 2400 cell
 original_val  move / >= 2400 / >= 2600 CE over every original validation row
               -> results/lm-eval/RUN/original-val.json (+ per-row sums)
 
-The model is rebuilt from this package, whose hashed files (train.provenance) must be the checkpoint's:
-score a study's checkpoints with its frozen package. Checkpoints from before the package layout load from
-their run's frozen flat source (--source). The final test splits are not exposed.
+The model is rebuilt from this package, whose hashed files (train.provenance) must be the checkpoint's (a published
+one, a directory, only gets a warning): score a study's checkpoints with its frozen package. Checkpoints from before
+the package layout load from their run's frozen flat source (--source). The final test splits are not exposed.
 """
 
 import argparse
@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -43,13 +44,18 @@ def tokens(model, x):
     return (x, x) if "target_seq" in inspect.signature(model.forward).parameters else (x,)
 
 
-def training_code(state, source=None):
+def training_code(state, source=None, published=False):
     """(packed, network, trainer): the modules that trained a checkpoint. Without source, this package's,
-    whose hashed files must be the checkpoint's; with source, a checkpoint from before the package layout,
-    loaded from its run's frozen flat source, checked file by file."""
+    whose hashed files must be the checkpoint's, or for a published one should be; with source, a checkpoint
+    from before the package layout, loaded from its run's frozen flat source, checked file by file."""
     recorded = state["source_sha256"]
     if source is None:
-        assert recorded == source_hashes(), (
+        changed = sorted({f for f, _ in recorded.items() ^ source_hashes().items()})
+        if changed and published:
+            warnings.warn(
+                f"changed since this checkpoint's release: {', '.join(changed)}; Allie 2.2's code is tag v2.2"
+            )
+        assert published or not changed, (
             "this package is not the code the checkpoint was trained with: check out the commit that is, or pass "
             "the frozen source of a run from before the package (--source)"
         )
@@ -93,7 +99,7 @@ def main():
         model_path = run / pointer["directory"] / "model.pt"
     state, model_sha = read_hashed(model_path)
     assert "inference" in state, "Checkpoint needs saved inference schedule/buffers"
-    packed, network, trainer = training_code(state, a.source)
+    packed, network, trainer = training_code(state, a.source, checkpoint.is_dir())
     Packed, ratings = packed.Packed, trainer.ratings
     Config, core, create_model = network.Config, network.core, network.create_model
     make_context = network.make_context

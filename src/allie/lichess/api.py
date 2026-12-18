@@ -8,6 +8,7 @@ allie.predict("1. e4 e5 2. Nf3", 1800, 1750, "180+2", search=64)  # Allie 2.2S: 
 
 import io
 import re
+import threading
 from itertools import accumulate
 
 import chess
@@ -59,10 +60,10 @@ def parse_time_control(tc):
 
 class Allie:
     """predict() and play() go on from a recent call's game where they can, so asking move after move in one game
-    reads one or two new positions."""
+    reads one or two new positions. Threads may share one Allie: it answers them in turn."""
 
     def __init__(self, engine, sessions=4):
-        self.engine, self.sessions, self.keep = engine, [], sessions
+        self.engine, self.sessions, self.keep, self.lock = engine, [], sessions, threading.Lock()
 
     @classmethod
     def from_pretrained(cls, name=REPO, **options):
@@ -75,7 +76,7 @@ class Allie:
         win / draw / loss probabilities; think_time: expected seconds on this move.
         time_control: "180+2" or (base, increment) in seconds, None if unknown. clocks: each
         mover's time left after each move in seconds (None entries unknown); PGN %clk comments
-        fill it. Without clocks the model reads them as unknown, as in its clockless games.
+        fill it. With none known, each move takes as long as the model expects; the games' own clocks predict better.
         search: positions to look at first, 0 or 16 to 256 (engine.net.sizes)."""
         ucis, pgn_clocks = parse_moves(moves)
         clocks = list(clocks) if clocks is not None else pgn_clocks
@@ -83,24 +84,23 @@ class Allie:
             raise ValueError(f"{len(clocks)} clocks for {len(ucis)} moves")
         clocks = [None if c is None else int(c + 0.5) for c in clocks]
         base, inc = parse_time_control(time_control)
-        # no clock at all reads as the model's clockless games (the header keeps the time
-        # control); gaps between known clocks are filled
-        known = base if any(c is not None for c in clocks) or not ucis else None
-        clocks, board = fill(clocks, known), chess.Board()
+        board = chess.Board()
         for m in ucis:
             board.push_uci(m)
         legal = [m.uci() for m in board.legal_moves]
         if not legal:
             raise ValueError("the game is over")
         tokens = header(base, inc, white_elo, black_elo) + [MOVE_ID[m] for m in ucis]
-        feats = [
-            features(p - HEADER + 1, known, inc, clocks) if p >= HEADER - 1 else [-1] * 3 for p in range(len(tokens))
-        ]
-        net = self._game(tokens, 3 if base is None else FORMATS[speed(base, inc)])
-        word = net.read(tokens, feats)
-        lp = word["lp"][places(legal)].astype(float)
-        if search and len(legal) > 1:
-            lp += corrections(net.search(search), legal)
+        with self.lock:
+            net, made = self._game(tokens, 3 if base is None else FORMATS[speed(base, inc)])
+            if base is None or any(c is not None for c in clocks):
+                clocks = fill(clocks, base)
+            else:  # the model saw no online game without clocks
+                clocks = self._clocks(net, tokens, base, inc, made)
+            word = net.read(tokens, _features(tokens, base, inc, clocks))
+            lp = word["lp"][places(legal)].astype(float)
+            if search and len(legal) > 1:
+                lp += corrections(net.search(search), legal)
         p = np.exp(lp - np.logaddexp.reduce(lp)).tolist()
         return dict(
             moves={legal[i]: p[i] for i in np.argsort(-lp, kind="stable")},
@@ -129,17 +129,34 @@ class Allie:
         rng = rng or np.random.default_rng()
         return list(p)[rng.choice(len(w), p=w / w.sum())]
 
+    def _clocks(self, net, tokens, base, inc, made):
+        """made, the clocks after a game's first moves, continued to all: a move takes the median of the model's think times."""
+        for k in range(len(made), len(tokens) - HEADER):
+            left = base  # each side's first move is free
+            if k > 1:
+                time = net.read(tokens[: HEADER + k], _features(tokens[: HEADER + k], base, inc, made))["time"]
+                left = max(made[k - 2] - CENTRES[(time.cumsum() < time.sum() / 2).sum()], 1) + inc
+            made.append(int(left))
+        return made
+
     def _game(self, tokens, form):
-        """The engine's game that shares this one's header and first moves, or a new one; its tokens become these."""
+        """The engine's game that shares this one's header and first moves, or a new one, whose tokens become these; and the clocks that
+        _clocks made for the moves they share."""
         common = lambda s: sum(accumulate((a == b for a, b in zip(s[0], tokens)), min))  # noqa: E731
         best = max((s for s in self.sessions if s[1] == form), key=common, default=None)
         if best is None or common(best) < HEADER:
-            best = [tokens, form, self.engine.net.game(form)]
+            best = [tokens, form, self.engine.net.game(form), []]
         else:
             self.sessions.remove(best)
+            del best[3][common(best) - HEADER :]
             best[0] = tokens
         self.sessions = [best, *self.sessions][: self.keep]
-        return best[2]
+        return best[2:]
+
+
+def _features(tokens, base, inc, clocks):
+    """Clock features of every token."""
+    return [features(p - HEADER + 1, base, inc, clocks) if p >= HEADER - 1 else [-1] * 3 for p in range(len(tokens))]
 
 
 def main(argv=None):

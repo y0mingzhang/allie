@@ -1,5 +1,5 @@
 //! The model and its tail: one step reads some positions of some games' lines, by one network, on all threads (allie.lichess.reference's
-//! `forward`; SPEC.md, 1). Every thread runs the same code over its own share of each phase's work and waits for the others at its end
+//! `forward`). Every thread runs the same code over its own share of each phase's work and waits for the others at its end
 //! (`sync`). Sums are FP32 throughout; only what is kept for later positions (`Lines`) is BF16.
 
 #![allow(clippy::missing_safety_doc, clippy::needless_range_loop)]

@@ -1,4 +1,4 @@
-//! Allie 2.2's CPU engine (SPEC.md): Python sees `allie_fast.Engine` and its games.
+//! Allie 2.2's CPU engine: Python sees `allie_fast.Engine` and its games.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

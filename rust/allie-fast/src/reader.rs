@@ -1,4 +1,4 @@
-//! The Reader (allie.lichess.reference's `reader`; SPEC.md, 4.5): a small transformer over the positions of a tree, which says what the
+//! The Reader (allie.lichess.reference's `reader`): a small transformer over the positions of a tree, which says what the
 //! log-probabilities of the eight likeliest moves gain. Every thread runs `Run::all`, as in model.rs.
 
 #![allow(clippy::missing_safety_doc)]

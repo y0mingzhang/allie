@@ -41,7 +41,7 @@ def build(cls, d):
     names = {f.name: f for f in fields(cls)}
     unknown = set(d) - set(names)
     if unknown:
-        raise ValueError(f"unknown {cls.__name__} keys: {sorted(unknown)}")
+        raise ValueError(f"unknown {cls.__name__} keys: {sorted(unknown)}; the keys are in configs/lichess-bot.toml")
     sub = {"challenge": Challenge, "play": Play, "chat": Chat}
     return cls(**{k: build(sub[k], v) if k in sub else v for k, v in d.items()})
 

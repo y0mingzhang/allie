@@ -44,8 +44,13 @@ def resolve(name, **hub):
         return Path(name)
     from huggingface_hub import snapshot_download
 
-    files = ["model.safetensors", "look.safetensors", "strength.json"]
-    return Path(snapshot_download(name, allow_patterns=files, **hub))
+    for files in (["look.safetensors", "strength.json"], ["model.safetensors"]):  # the large file last
+        home = Path(snapshot_download(name, allow_patterns=files, **hub))
+        if not (home / files[0]).exists():
+            raise ValueError(
+                f"{name} has no {files[0]}: this code runs Allie 2.2; for 2.1 check out commit 53e4de8f, for 2.0 cad41559"
+            )
+    return home
 
 
 def facts(path):

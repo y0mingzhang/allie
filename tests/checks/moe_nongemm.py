@@ -92,7 +92,7 @@ def interpret():
 
 def base_scripts(base):
     out = tempfile.mkdtemp()
-    repo = os.environ.get("ALLIE_PROJECT_ROOT", HERE.parent)  # for a git-archived copy of scripts/
+    repo = os.environ.get("ALLIE_PROJECT_ROOT", HERE.parents[1])  # for a git-archived copy of scripts/
     git = ["git", "-C", str(repo), "archive", f"{base}:scripts"]
     tar = subprocess.run(git, capture_output=True, check=True).stdout
     subprocess.run(["tar", "-x", "-f", "-", "-C", out], input=tar, check=True)

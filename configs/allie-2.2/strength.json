@@ -1,5 +1,5 @@
 {
- "note": "strength-stack, stack22-full, row floor128, tilted in bullet too, 2026-12-16",
+ "note": "fitted on strength/2026-07.npz: at least 128 positions from 1800 up, except in bullet",
  "nets_sha256": "2f9f95f087a24dfa025434566930eeb1b019630c270d372e8f0f1fc141883b4d",
  "rule_sha256": "428cbb24beb35741ea932f5944d768d80cfa5f4e2f987d904b48346c46c5c87b",
  "bullet": {

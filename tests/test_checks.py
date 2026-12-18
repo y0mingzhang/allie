@@ -56,6 +56,7 @@ TRITON36 = [
     )
 ]
 NOCOMPILE = {"TORCH_COMPILE_DISABLE": "1"}
+CPU = {"CUDA_VISIBLE_DEVICES": ""}
 CONFIG = ROOT / "configs/allie-2.0/resume-config.json"
 
 
@@ -74,10 +75,10 @@ def check(name, *args, torchrun=0, env=None, marks=(), id=None):
         check("prune_final"),
         check("signal_handlers", marks=TRITON36),
         check("zero_masters"),
-        check("moe_center", marks=HIST),
-        check("moe_gate_floor", marks=HIST),
-        check("moe_log_gates", marks=HIST),
-        check("moe_nongemm", marks=HIST),
+        check("moe_center", env=CPU, marks=HIST),
+        check("moe_gate_floor", env=CPU, marks=HIST),
+        check("moe_log_gates", env=CPU, marks=HIST),
+        check("moe_nongemm", "layer", marks=GPU + HIST, id="moe_nongemm-layer"),
         check("fused_blend", marks=DATA),
         check("game_blocks", env=NOCOMPILE, marks=DATA),
         check("moe_shard", env=NOCOMPILE, marks=DATA),
@@ -111,6 +112,7 @@ def check(name, *args, torchrun=0, env=None, marks=(), id=None):
             marks=GPU,
             id="moe_nongemm-cuda",
         ),
+        *(check(name, marks=GPU) for name in ("looks", "mirrored", "moves", "past", "squarenet")),
         check("fused_blend", "cuda", marks=GPU + DATA, id="fused_blend-cuda"),
         check("game_blocks", "--device", "cuda", marks=GPU + DATA, id="game_blocks-cuda"),
     ],

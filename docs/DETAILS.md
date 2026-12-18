@@ -24,7 +24,7 @@ Allie 2.2 was trained from scratch; nothing comes from Allie 2.1's weights or pr
 - The same game store and months as Allie 2.1, without July 2026. New sampling shares per time control and rating, without ultrabullet, correspondence or Lichess games between bots. Clocks are never hidden (Allie 2.1 hid them in 10% of games). In nine of ten games the first 0 to 36 plies, at random, are left out, so more compute goes to later moves. In the last tenth of the run, each group's games are its newest up to June 2026.
 - The final weights are used as they are: no moving average, no second anneal.
 
-**Main evaluation.** Each row is the mean of its cells' loss, as [below](#main-evaluation) for Allie 2.1. This is the README's main test.
+**Main evaluation.** Each row is the mean of its cells' loss, as [below](#main-evaluation) for Allie 2.1.
 
 | | Allie 2.1 | Allie 2.2 | Difference |
 |---|---:|---:|---:|
@@ -42,9 +42,11 @@ Allie 2.2 was trained from scratch; nothing comes from Allie 2.1's weights or pr
 
 Allie 2.2 is better in 15 of the 16 cells in both months. The exception is bullet at 2000-2400, worse by 0.001 in both.
 
-**Training compute to reach Allie 2.1's loss.** Allie 2.1 scored 1.2240 after 8.27×10²⁰ FLOPs. We have two runs of Allie 2.2's recipe on either side of that: 6 blocks of width 1152 on 4.1B tokens scored 1.2440 after 2.89×10¹⁸ FLOPs, and Allie 2.2 itself 1.2124 after 5.89×10¹⁹. A straight line between them in log FLOPs and log (loss − 1.178) crosses 1.2240 at 1.54×10¹⁹: 54 times less. 1.178 is the limit assumed for unlimited compute. With 1.16 instead, the factor is 50. A straight line in the loss itself, which ignores that loss curves flatten, gives 42. No run was trained to end at exactly 1.2240.
+### Training compute to reach Allie 2.1's loss
 
-**What these tests can't tell.**
+Allie 2.1 scored 1.2240 after 8.27×10²⁰ FLOPs. We have two runs of Allie 2.2's recipe on either side of that: 6 blocks of width 1152 on 4.1B tokens scored 1.2440 after 2.89×10¹⁸ FLOPs, and Allie 2.2 itself 1.2124 after 5.89×10¹⁹. A straight line between them in log FLOPs and log (loss − 1.178) crosses 1.2240 at 1.54×10¹⁹: 54 times less. 1.178 is the limit assumed for unlimited compute. With 1.16 instead, the factor is 50. A straight line in the loss itself, which ignores that loss curves flatten, gives 42. No run was trained to end at exactly 1.2240.
+
+### What these tests can't tell
 
 - While we developed Allie 2.2, the timed runs were scored on the July and September evaluations, and so were earlier versions of the search. So neither month is untouched for its recipe, though no game from either was trained on.
 - Training includes August 2026, the month after the blitz benchmark's.
@@ -161,7 +163,7 @@ So far this is the **lighter search**. As the bot plays, Allie 2.2S also does tw
 
 **Speed.** On an AMD EPYC 7763 with 12 threads, in int8, Allie 2.2 takes 1.8 ms a move (Allie 2.1: 14.3). A search of 32 positions takes about 28 ms and one of 128 about 95 ms, in 1 GB of memory.
 
-**Strength.** The test is Allie 2.1's: move accuracy and blunder rate in 40 groups by time control and rating, against the humans who played there. That makes 80 tests a month. A test is missed when the gap is outside its 95% interval, so about 4 would be missed by chance. Stockfish scores every legal move, and a model's accuracy is the average over its probabilities.
+**Strength.** The test is Allie 2.1's: move accuracy and blunder rate in 40 groups by time control and rating, against the humans who played there. That makes 80 tests a month. A test is missed when the gap (for blunder rates, the logarithm of the ratio) is outside its 95% interval, so about 4 would be missed by chance. Stockfish scores every legal move, and a model's accuracy is the average over its probabilities.
 
 | Tests missed, of 80 | July | September |
 |---|---:|---:|
@@ -176,10 +178,10 @@ So far this is the **lighter search**. As the bot plays, Allie 2.2S also does tw
 - **July is judged by halves:** each half of its games with constants fit on the other half. September uses the constants from all of July, which the bot has.
 - **A count is noisy.** With fresh games of the same month it would move by about 2.
 - **Where it misses.** July: bullet at 2200 and classical at 2600 (both measures), blunders in rapid at 1400. September: accuracy in rapid at 2400 and 2600 and in classical at 1200, blunders in blitz at 2200 and rapid at 1600. At 2600 in rapid and classical it is slightly too weak.
-- **Without search,** accuracy rises too slowly with rating, at 0.5 to 0.6 of the human rate in rapid and classical.
+- **Without search,** accuracy rises too slowly with rating: from 1600 up, at 0.5 to 0.6 of the human rate in rapid and classical.
 - **Allie 2.1's 5 in July,** [below](#allie-21-against-allie-20), averages the two halves' gaps. Counted as here, it is 4.
 
-These tests can't replace results of games. Allie 2.1 passes them about as well, yet against opponents rated 1200 to 1800 on Lichess it scored above its target by 58 ± 14 Elo in bullet, 38 ± 5 in rapid and 68 ± 14 in classical, and below it by 11 ± 6 in blitz. Allie 2.2S hasn't played enough games yet to check.
+These tests can't replace results of games. Allie 2.1 passes them about as well, yet on Lichess, set 90 points below opponents rated 1200 to 1800, it still scored 58 ± 14 Elo above them in bullet, 38 ± 5 in rapid and 68 ± 14 in classical, and 11 ± 6 below them in blitz. Games won on time or abandoned aren't counted; with them it scored higher still. Allie 2.2S hasn't played enough games yet to check.
 
 ## What didn't work in 2.2
 
@@ -226,8 +228,8 @@ Runs and scores go to `results/` in the checkout. Where a step leaves something 
    for d in 404 4040; do (cd $ALLIE_DATA/ext-v1/raw/ccrl/$d && 7za x *.7z > extract.log); done      # needs 7-Zip
    python -m allie.data.external parse && python -m allie.data.external finalize
    ```
-   What's in `raw/` can go once its month is built.
-2. **Train.** `allie-train configs/allie-2.2.json` on 8 GPUs, 22 hours; the same command resumes a run that stopped. [configs/allie-2.2-small.json](../configs/allie-2.2-small.json) (`--nproc 4`) is the small run behind the [training compute](#allie-22) figure. To try it on one GPU, on one month (7 GB to download, then 15 minutes):
+   What's in `raw/` can go once its month is built. The over-the-board and engine games ([TWIC](https://theweekinchess.com/twic), [PGN Mentor](https://www.pgnmentor.com/files.html), [Lichess broadcasts](https://database.lichess.org/#broadcasts), [CCRL](https://computerchess.org.uk), [TCEC](https://github.com/TCEC-Chess/tcecgames)) aren't in our dataset, and each source has its own terms; Lichess broadcasts are CC BY-SA 4.0.
+2. **Train.** `allie-train configs/allie-2.2.json` on 8 GPUs, 22 hours; the same command resumes a run that stopped. [configs/allie-2.2-small.json](../configs/allie-2.2-small.json) (`--nproc 4`) is the small run behind the [training compute](#training-compute-to-reach-allie-21s-loss) figure. To try it on one GPU, on one month (7 GB to download, then 15 minutes):
    ```sh
    m=data-v1-hist2/2017-05; python -m allie.data.fetch ${m#*/} raw/$m
    python -m allie.data.fastbuild build --hf raw/$m --out $ALLIE_DATA/$m && python -m allie.data.fastbuild finalize --out $ALLIE_DATA/$m
@@ -287,7 +289,7 @@ Three silent, captioned animations, five to seven minutes each. Each teaser link
 
 ## Allie 2.1
 
-**Allie 2.1** is a transformer with 9.2B parameters, of which only 1.2B are used for each move. It trained on 112B tokens of online and over-the-board games and finished on October 28, 2026. The Lichess bot has played it since October 30, 2026.
+**Allie 2.1** is a transformer with 9.2B parameters, of which only 1.2B are used for each move. It trained on 112B tokens of online and over-the-board games and finished on October 28, 2026. The Lichess bot played it from October 30 to December 17, 2026.
 
 Our main test set covers every time control and rating level. Its games come from July 2026, a month held out from training.
 
@@ -305,7 +307,7 @@ The model reads the game as a sequence of moves, with both ratings and the time 
 
 Besides the next move, it predicts how long the player will think and how the game will end.
 
-Allie 2.1 is Allie 2.0's design, wider and trained longer. It finished training on October 28, 2026. Its weights are on Hugging Face as [`yimingzhang/allie-2.1`](https://huggingface.co/yimingzhang/allie-2.1); the Lichess bot has played it since October 30, 2026. Sections that describe Allie 2.0's model or run say so.
+Allie 2.1 is Allie 2.0's design, wider and trained longer. It finished training on October 28, 2026. Its weights are on Hugging Face as [`yimingzhang/allie-2.1`](https://huggingface.co/yimingzhang/allie-2.1). Sections that describe Allie 2.0's model or run say so.
 
 **Model.** What differs from Allie 2.0:
 
@@ -557,7 +559,7 @@ Allie 2.0, the previous release, is the big run's final checkpoint after its sec
 | Maia-3 79M | −0.0238 [−0.0272, −0.0208] | +0.48 [+0.27, +0.70] |
 | Before the second anneal | −0.0026 [−0.0033, −0.0019] | +0.03 [−0.07, +0.13] |
 
-Compute per move counts forward-pass FLOPs with the game so far cached, not measured time. Top-1 accuracy on the 2400+ band is 64.5% for Allie 2.1 and 63.1% for Allie 2.0. Allie 2.1's own table is under [Allie 2.1](#allie-21).
+Compute per move counts forward-pass FLOPs with the game so far cached, not measured time. A multiply-add counts as two, for every model. Top-1 accuracy on the 2400+ band is 64.5% for Allie 2.1 and 63.1% for Allie 2.0. Allie 2.1's own table is under [Allie 2.1](#allie-21).
 
 ### Tables
 
@@ -846,8 +848,7 @@ Allie 2.2S plays on Lichess as [**AllieTheChessBot**](https://lichess.org/@/Alli
 
 - **Time controls.** Bullet to classical: 1 to 60 minutes, with up to 180 seconds of increment.
 - **Games.** Rated or casual, standard chess from the starting position.
-- **It plays at your level.** The bot takes on your rating. Then it plays a move a player of that rating would likely make.
-- **It plays like a human opponent at your level.**
+- **It plays near your level.** The bot is set 90 points below your rating, because Allie 2.1 still scored a little above its opponents when set 50 to 70 below. Then it plays a move a player of that rating would likely make.
 - **It thinks like a human.** Before each move, it waits about as long as a person would.
 - **Availability.** It plays humans only, up to ten games at a time and one game per opponent.
 
@@ -896,7 +897,7 @@ Allie 2.2's speed is [above](#allie-22s). The engine and scripts here are those 
 - **Elsewhere.** On a GPU a move takes about 10 ms (CUDA graphs). A laptop has less memory bandwidth: we estimate 20-35 ms a move, untested.
 
 
-One cached step: the time a move takes once the opponent's move arrives, median of 35 steps of a game (`analysis/lichess/speed.py`), for Allie 2.1. A step of 16 or 64 games reads one new token for each. CPU: int8 weights and the Rust engine unless noted. Memory: the process's resident size, 11.8 GB with 64 games in int8; on a GPU, the weights. GB/s: what one game reads per second (1.29 GB a move in int8), as the script reports it. The nodes were shared with other users' jobs. Allie 2.0's table is in [commit cad41559](https://github.com/y0mingzhang/allie/blob/cad41559/docs/DETAILS.md#fast-inference).
+One cached step: the time a move takes once the opponent's move arrives, median of 35 steps of a game ([`analysis/lichess/speed.py`](https://github.com/y0mingzhang/allie/blob/53e4de8f/analysis/lichess/speed.py)), for Allie 2.1. A step of 16 or 64 games reads one new token for each. CPU: int8 weights and the Rust engine unless noted. Memory: the process's resident size, 11.8 GB with 64 games in int8; on a GPU, the weights. GB/s: what one game reads per second (1.29 GB a move in int8), as the script reports it. The nodes were shared with other users' jobs. Allie 2.0's table is in [commit cad41559](https://github.com/y0mingzhang/allie/blob/cad41559/docs/DETAILS.md#fast-inference).
 
 | Device | Threads | 1 game: ms per move | GB/s | 16 games: ms per step | 64 games: ms per step | Memory |
 |---|---:|---:|---:|---:|---:|---:|
@@ -962,14 +963,14 @@ Commands run inside the environment: prefix them with `uv run`, or activate `.ve
 | `tests/` | `test_checks.py` runs each check in `tests/checks/` as its own program; `lichess/` tests the bot and the engine |
 | `analysis/` | The analysis scripts behind the search and comparison results, as run |
 
-**Paths.** `ALLIE_DATA` holds the game stores and evaluation sets. `ALLIE_PROJECT_ROOT` is where `results/` receives runs and scores; it defaults to the checkout. `ALLIE_SCRATCH` holds what a job can rebuild, best on node-local disk: the trainer's board encoder and the store builder, compiled, compiler caches, a study's staged runtime and local runs; it defaults to `~/.cache/allie`.
+**Paths.** `ALLIE_DATA` holds the game stores and evaluation sets; it defaults to `~/allie-data`. `ALLIE_PROJECT_ROOT` is where `results/` receives runs and scores; it defaults to the checkout. `ALLIE_SCRATCH` holds what a job can rebuild, best on node-local disk: the trainer's board encoder and the store builder, compiled, compiler caches, a study's staged runtime and local runs; it defaults to `~/.cache/allie`.
 
-**Tests.** `uv run pytest` skips checks whose GPU or data is missing.
+**Tests.** `uv sync --all-extras`, then `uv run pytest`, which skips checks whose GPU or data is missing.
 
 **Continuing from weights.** The trainer's `--init-from` starts from a checkpoint's weights with a fresh optimizer, as the second anneal did.
 
 **Experiments.** A round file declares runs. `allie-exp plan ROUND WAVE` freezes the package, recipe tables, data pin and game counts into a study directory, with their hashes. `allie-exp submit` and `task` then run it on Slurm, resuming across jobs, and evaluate each run. The trainer refuses to resume a run whose source or settings changed.
 
-**Checkpoints.** A training checkpoint records the hashes of the code that trained it, and the evaluator, the benchmark scorer and the search load it only with that code (`allie.train.provenance`): this package loads Allie 2.2's. Those from before the package layout, Allie 2.0's and 2.1's among them, record flat file names and load from their run's frozen source with `--source`.
+**Checkpoints.** A training checkpoint records the hashes of the code that trained it, and the evaluator, the benchmark scorer and `allie.search` load it only with that code (`allie.train.provenance`). A published one, a directory with `model.pt`, gets only a warning that names the files changed since; tag `v2.2` is the code Allie 2.2 was released with. Those from before the package layout, Allie 2.0's and 2.1's among them, record flat file names and load from their run's frozen source with `--source`.
 
 **Not in git.** Training data, checkpoints and per-run results live on group storage under `ALLIE_DATA` and `results/`.

@@ -3,8 +3,8 @@
 `allie.lichess` runs Allie 2.2 as a [Lichess bot](https://lichess.org/api#tag/Bot), and predicts moves from Python or the command
 line. It needs no GPU: one CPU process holds the networks once and plays several games at a time. **Allie 2.2** is the model alone: it
 reads the game and says what a human would play. **Allie 2.2S** is the model with its lookahead: where the rule says that it pays, it
-looks at 16 to 256 positions below the one at hand, corrects the model's word by what it finds there, and plays at the strength of
-humans of its rating.
+looks at 16 to 256 positions below the one at hand, corrects the model's word by what it finds there, and plays about as accurately
+as humans of its rating.
 
 - **Networks.** `model.safetensors` (the model) and `look.safetensors` (the lookahead's own last blocks, the small network that reads
   the tree, and the rule for how many positions a move gets), written by `export.py` from training checkpoints and by `quantize.py` in
@@ -19,7 +19,8 @@ humans of its rating.
   resignation, reconnects and rate limits.
 
 Allie 2.1's bot is at [commit 53e4de8f](https://github.com/y0mingzhang/allie/tree/53e4de8f), Allie 2.0's at
-[cad41559](https://github.com/y0mingzhang/allie/tree/cad41559): check out the whole of it.
+[cad41559](https://github.com/y0mingzhang/allie/tree/cad41559): check out the whole of it. A config of Allie 2.1's needs three changes here: set
+`model = "yimingzhang/allie-2.2"`, drop `device`, `dtype`, `active_experts` and `int8`, and give `play.search` as positions (0, 16 .. 256).
 
 ## Setup
 
@@ -63,6 +64,9 @@ allie.analyze(["e2e4", "e7e5"], 1500, 1500, "60+0", clocks=[60, 59])  # also win
 allie.play("1. e4 e5 2. Nf3", elo=1200)  # a move sampled as a 1200 player would play it
 ```
 
+Give the clocks if you know them, as `clocks` or as `[%clk]` in the PGN: without them each move is taken to last as long as the model expects,
+and the loss is about 0.02 higher.
+
 On the command line: `allie-predict "1. e4 e5 2. Nf3" --elo 1800 --tc 180+2 --search 64 --model DIR` prints the most likely moves, the win /
 draw / loss probabilities and the expected think time.
 
@@ -74,7 +78,8 @@ draw / loss probabilities and the expected think time.
 | `human` | Allie 2.2: samples a move from the model's distribution for a player of `play.rating`, at `play.temperature` (1 = the model's own distribution). |
 | `strongest` | Plays the likeliest move of a player of `play.rating` (for example 2800), with `play.search` positions looked at first (0: none). |
 
-`rating = "opponent"` mirrors the opponent's rating. `play.offset` is added to it.
+`rating = "opponent"` mirrors the opponent's rating. `play.offset` is added to it; AllieTheChessBot plays at -90, since Allie 2.1 scored above
+its opponents at -50 and -70.
 
 - **Think time.** The bot waits for a think time drawn from the model's think-time head: a distribution over
   63 bins, from 0 s to over an hour, given the position, both clocks and both ratings. It is a draw, not

@@ -39,7 +39,7 @@ def main():
         assert pointer["format"] == "allie-modded-medium-1"
         model_path = checkpoint.parent / pointer["directory"] / "model.pt"
     state, model_sha = read_hashed(model_path)
-    network = training_code(state, a.source)[1]
+    network = training_code(state, a.source, checkpoint.is_dir())[1]
     Config, core, create_model = network.Config, network.core, network.create_model
     make_context = network.make_context
 

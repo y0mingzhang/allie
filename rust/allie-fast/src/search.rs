@@ -1,4 +1,4 @@
-//! The lookahead (allie.lichess.reference's `search`; SPEC.md, 4): a tree of likely lines below the position at hand, read by the tail some
+//! The lookahead (allie.lichess.reference's `search`): a tree of likely lines below the position at hand, read by the tail some
 //! positions at a time, that position once more, and the Reader's corrections to its likeliest moves.
 
 use std::sync::Mutex;

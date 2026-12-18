@@ -10,7 +10,7 @@ import pytest
 from allie.lichess import behaviour, cli, strength
 from allie.lichess.behaviour import speed
 from allie.lichess.config import Config
-from allie.lichess.engine import MARGIN, Engine, Game, Play, corrections, places
+from allie.lichess.engine import MARGIN, Engine, Game, Play, corrections, places, resolve
 
 from .test_tokens import random_game
 from .tiny import constants
@@ -197,3 +197,14 @@ def test_loading(tiny, monkeypatch, tmp_path):
 def test_speed():
     assert [speed(*tc) for tc in ((15, 0), (60, 0), (120, 1), (180, 0), (180, 2), (600, 0), (900, 10), (1800, 20))] == [
         "ultraBullet", "bullet", "bullet", "blitz", "blitz", "rapid", "rapid", "classical"]  # fmt: skip
+
+
+def test_an_older_model_is_refused(tmp_path, monkeypatch):
+    """Before its weights are downloaded."""
+    asked = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download", lambda name, allow_patterns: asked.extend(allow_patterns) or tmp_path
+    )
+    with pytest.raises(ValueError, match="for 2.1 check out commit"):
+        resolve("yimingzhang/allie-2.1")
+    assert "model.safetensors" not in asked

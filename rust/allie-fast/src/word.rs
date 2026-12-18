@@ -1,4 +1,4 @@
-//! What the model says of a position, and what a lookahead of each size should gain there (SPEC.md, 3).
+//! What the model says of a position, and what a lookahead of each size should gain there.
 
 use crate::kernels::{dot, entropy, gelu_exact, log_softmax};
 use crate::model::{Out, MOVES};

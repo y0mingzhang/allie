@@ -20,7 +20,7 @@ SECONDS = torch.tensor([*range(16), *(16 * np.exp(np.arange(47) / 7.06))], dtype
 
 
 def more(m):
-    """What models after v9 may have: looks at the squares, candidate moves, and a move head that takes them."""
+    """What only newer models have: looks at the squares, candidate moves, and a move head that takes them."""
     return getattr(m, "looks", None), getattr(m, "moves", None), hasattr(m, "moves")
 
 

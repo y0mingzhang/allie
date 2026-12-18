@@ -1,5 +1,5 @@
 """Stratified evaluation set from one held-out Lichess month: strat-eval-v1 (July 2026 in data-v1) by default,
-strat-eval-v2 (September 2026) with --store DIR --out DIR. Ours left out the games of some private lists (--splits), so the same call
+strat-eval-v2 (September 2026) with --store DIR --out DIR. Ours left out some games kept for other tests (--splits), so the same call
 draws other games: the published files are the ones to score on.
 
 Cells are format {bullet, blitz, rapid, classical} x mover Elo {<1400, 1400-2000, 2000-2400, >=2400}.

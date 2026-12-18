@@ -1,4 +1,4 @@
-"""What a model plays at the strength fit's positions (analysis/strength), each read from its game's moves before it: its policy,
+"""What a model plays at the strength fit's positions (analysis/strength_positions.py), each read from its game's moves before it: its policy,
 lookahead's corrections (allie.testtime.look) and its trees' values at the sizes that a rule (allie.testtime.budget) gives at --price,
 at 32, and at the rule's but no less than each of --floors for movers of 1800 and more in blitz and slower, all the beginnings of one
 tree. Parts of the positions in random order, OUT/PART.npz, for allie.testtime.calibrate.

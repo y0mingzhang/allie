@@ -2,8 +2,8 @@
 
 usage: python docs/explainers/figures/make_figures.py [--collect] [name ...]
 
---collect rebuilds data.json from the results under ALLIE_DATA and needs the allie package on the path. Drawing needs
-only data.json, matplotlib and docs/explainers/fonts. Text that clips, overlaps or falls below 13 pt warns.
+--collect rebuilds data.json from our runs' results, which aren't published, and needs the allie package on the path.
+Drawing needs only data.json, matplotlib and docs/explainers/fonts. Text that clips, overlaps or falls below 13 pt warns.
 """
 
 import argparse

@@ -17,6 +17,7 @@ moe_kernels.TUNED = moe_kernels.SMALL = moe_kernels.DGATES = True
 moe_kernels.CHUNKS = 4
 residual.SOME = 1
 T, E, K = 4096, 64, 4
+torch.manual_seed(0)
 
 
 def rand(*shape):
@@ -182,9 +183,11 @@ for d, hidden, shared in ((384, 192, 256), (640, 320, 432), (1024, 512, 688), (1
         used = [(n, v) for n, v in zip(names, args) if v is not None]
         gz, y = rand(t, d).detach(), runs[0][0]
         sides = [(*v, *grads(torch.cat(v), torch.cat((g[:t], gz)), [v for _, v in used])) for v in runs]
+        terms = (sides[-1][2] / r * (xs[0] + xs[1]).float()).norm()  # that dr is the sum of: they cancel
         for n, got, like, want in zip(["", " norm", *(f" d{n}" for n, _ in used)], *sides):
-            print(f"attention{n}: {(err := error(got, want)):.4f}, modules {(tol := error(like, want)):.4f}")
-            assert err < 1.5 * tol + (0.05 if n == " dr" else 0.005)  # r's is one sum of terms that cancel
+            far = (lambda v: ((v - want).abs() / terms).item()) if n == " dr" else (lambda v: error(v, want))
+            print(f"attention{n}: {(err := far(got)):.4f}, modules {(tol := far(like)):.4f}")
+            assert err < (0.05 if n == " dr" else 1.5 * tol + 0.005)
         back = [flip(v) for v in xs]
         tables = (flip(ve[0]), ve[1]) if ve[0] is not None else ve
         close("attention mirrored", attend.Attend.apply(*back, r, scalars, *ws, *tables, *rest, 0.9)[0], flip(y))

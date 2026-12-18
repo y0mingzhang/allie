@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import chess
 import numpy as np
 import pytest
@@ -38,6 +40,25 @@ def test_predict_goes_on_from_its_games(engine):
     assert len(allie.sessions) == 2
     out = allie.analyze(moves[:5], 1500, 1500, "60+0")
     assert len(out["wdl"]) == 3 and sum(out["wdl"]) == pytest.approx(1) and out["think_time"] > 0
+
+
+def test_without_clocks(engine):
+    """The clocks made up for a game are the same asked move after move as at once."""
+    moves, follow, once = random_game(3, 24), Allie(engine), Allie(engine)
+    ask = lambda allie, n, *clocks: allie.predict(moves[:n], 1500, 1700, "180+2", *clocks)  # noqa: E731
+    for n in (*range(25), 9, 24):
+        p = ask(follow, n)
+    q, made = ask(once, 24), once.sessions[0][3]
+    assert follow.sessions[0][3] == made and len(made) == 24 and made[:2] == [180, 180] and min(made) > 0
+    assert p == pytest.approx(q, abs=1e-2) and q == pytest.approx(ask(Allie(engine), 24, made), abs=1e-2)
+
+
+def test_threads_share_it(engine):
+    allie, moves = Allie(engine), random_game(4, 30)
+    ask = lambda n: allie.predict(moves[:n], 2400, 2400, "900+10", search=16)  # noqa: E731
+    alone = [ask(n) for n in range(30)]
+    with ThreadPoolExecutor(8) as pool:
+        assert all(p == pytest.approx(q, abs=1e-2) for p, q in zip(pool.map(ask, range(30)), alone))
 
 
 def test_search_changes_the_word(engine):

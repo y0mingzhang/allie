@@ -3,13 +3,13 @@
 Allie is a chess model that plays like a human. From the game so far, both players' ratings and the clocks, it predicts the move a person will make. It follows our paper, [Human-Aligned Chess With a Bit of Search](https://arxiv.org/abs/2410.03893) (ICLR 2025).
 
 - **Allie 2.2** is the model alone.
-- **Allie 2.2S** is the same model with search. It plays on Lichess as [AllieTheChessBot](https://lichess.org/@/AllieTheChessBot), at your rating.
+- **Allie 2.2S** is the same model with search. It plays on Lichess as [AllieTheChessBot](https://lichess.org/@/AllieTheChessBot), near your rating.
 
-They learned from games, more than 99% of them between people, and never from an engine's evaluations. The weights are on [Hugging Face](https://huggingface.co/yimingzhang/allie-2.2).
+They learned from games, more than 99% of them between people. Stockfish's evaluations were used only to tune and test how strong Allie 2.2S plays. The weights are on [Hugging Face](https://huggingface.co/yimingzhang/allie-2.2).
 
 ## Predicting human moves
 
-We test on 80,000 Lichess blitz positions from July 2026, a month left out of training. (We did look at scores on it while developing: [caveats](docs/DETAILS.md#allie-22).)
+We test on 80,000 Lichess blitz positions from July 2026, a month left out of training. (We did look at scores on it while developing, and fitted Allie 2.2S's strength on its games: [caveats](docs/DETAILS.md#what-these-tests-cant-tell).)
 
 | | Loss | Match | GFLOPs a move |
 |---|---:|---:|---:|
@@ -31,7 +31,7 @@ Allie 2.2 does better than Allie 2.1 and Maia-3 by more than the noise ([interva
 
 Allie 2.2S's row is the bot's setting, which searches 75 positions a move on average. A lighter search of 6 positions predicts blitz moves just as well. The bot searches more to match the strength of strong players.
 
-**Training cost.** Allie 2.2 reaches Allie 2.1's loss with about 50 times less training compute, estimated from two runs ([how](docs/DETAILS.md#allie-22)). The full run took 22 hours on 8 L40S GPUs; Allie 2.1's took 15 days.
+**Training cost.** For the same loss, Allie 2.2's recipe needs about 50 times less training compute than Allie 2.1's, estimated from two runs ([how](docs/DETAILS.md#training-compute-to-reach-allie-21s-loss)). Allie 2.2 itself used 5.9×10¹⁹ FLOPs, a 14th of Allie 2.1's.
 
 ### By time control and rating
 
@@ -39,7 +39,7 @@ This is a second set: about 396,000 positions from July and September 2026, afte
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/explainers/figures/match-dark.png">
-  <img src="docs/explainers/figures/match.png" alt="Four panels, one a time control: how often each model's top move is the move played, against the player's rating. The lines rise with rating, from 49 to 54% at 800 to 62 to 67% at 2600, but for a dip at the end in classical. Allie 2.2S is on top from 2000 up in blitz, rapid and classical. Maia-3 79M, in blitz only, is lowest.">
+  <img src="docs/explainers/figures/match.png" alt="Four panels, one a time control: how often each model's top move is the move played, against the player's rating. The lines rise with rating, from 49 to 54% at 800 to 62 to 67% at 2600, but for a dip at the end in classical and, without the new search, in rapid. Allie 2.2S is on top from 2000 up in blitz, rapid and classical. Maia-3 79M, in blitz only, is lowest.">
 </picture>
 
 | Match | Bullet | Blitz | Rapid | Classical |
@@ -61,7 +61,7 @@ A bot that matches a rating should play as accurately as people of that rating, 
   <img src="docs/explainers/figures/strength.png" alt="Accuracy and blunder rate against rating, in four panels each by time control. Humans' accuracy rises from about 85% at 800 to 89% in bullet and 95% in classical at 2600, and their blunder rate falls. Allie 2.2S lies on the humans' line everywhere. Allie 2.2 without search falls behind from about 1800 up, most in classical.">
 </picture>
 
-Over both months, Allie 2.2S is within 0.4 percentage points of the humans in each of the 40 groups, in accuracy and in blunder rate.
+With the two months taken together, Allie 2.2S is within 0.4 percentage points of the humans in each of the 40 groups, in accuracy and in blunder rate.
 
 The bot doesn't play its most likely move. It draws a move from its probabilities, so it makes human mistakes too. Drawn from Allie 2.2 alone, the moves are too weak for strong players in slow games. Search tells the model which moves are better, and we shift probability toward those, by an amount that depends on the rating and the time control. Eight constants of this shift are fit to Stockfish's judgments, its only other use here.
 
@@ -73,13 +73,13 @@ Accuracy and blunder rate in 40 groups make 80 tests a month. We count one as mi
 | Allie 2.1 | 4 | 11 |
 | Allie 2.2, no search | 32 | 30 |
 
-We chose this setting after seeing both months. These are also tests on single positions, not results of games. Allie 2.1 passes them about as well, yet on Lichess it scored up to about 70 Elo above its opponents in some time controls, even when set 90 below them. Allie 2.2S hasn't been checked in that way yet.
+We chose this setting after seeing both months. These are also tests on single positions, not results of games. Allie 2.1 passes them about as well, yet on Lichess it scored above its opponents in bullet, rapid and classical, even when set 90 points below them. The bot is still set 90 below; Allie 2.2S hasn't played enough games to check.
 
 ## How it works
 
 **The model** is a transformer that reads the game move by move, with both ratings, the time control and the clocks. It is a mixture of experts: most layers send each move to 4 of 64 small networks, so about 140M of its 694M parameters are used for a move. A graph network passes messages between the board's 64 squares, along the lines on which pieces attack or see each other. The model also predicts how long the player will think and how the game will end.
 
-**Search.** A small network first estimates how much a search would help, and the search gets more positions where it should help more. For players rated 1800 and up, except in bullet, the bot always searches at least 128 if its clock allows. The search follows the likeliest lines of play. A second small transformer then reads all the positions found and corrects the probabilities of the 8 likeliest moves. It learned this from human moves alone. Strong players with time calculate, and looking ahead helps to predict what they find.
+**Search.** A small network first estimates how much a search would help, and the search gets more positions where it should help more. For players rated 1800 and up, except in bullet, the bot always searches at least 128 if its clock allows. The search follows the likeliest lines of play. A second small transformer then reads all the positions found and corrects the probabilities of the 8 likeliest moves. It learned this from human moves alone.
 
 [DETAILS](docs/DETAILS.md#allie-22) has the sizes, the training and all the numbers. Three [short videos](docs/DETAILS.md#explainer-videos) explain Allie 2.1.
 
@@ -87,8 +87,8 @@ We chose this setting after seeing both months. These are also tests on single p
 
 ```sh
 git clone https://github.com/y0mingzhang/allie && cd allie
-uv sync --extra bot --extra fast && source .venv/bin/activate     # needs uv and Rust
-allie-predict "1. e4 e5 2. Nf3" --elo 1800 --tc 180+2             # every move's probability, on a CPU
+uv sync --extra bot --extra fast && source .venv/bin/activate     # Linux on x86-64; needs uv and Rust
+allie-predict "1. e4 e5 2. Nf3" --elo 1800 --tc 180+2             # the likeliest moves, on a CPU
 ```
 
 From Python, and with search: [the model card](https://huggingface.co/yimingzhang/allie-2.2).
@@ -104,7 +104,7 @@ export ALLIE_DATA=~/allie-data
 hf download yimingzhang/allie-2.2 --local-dir allie-2.2
 hf download yimingzhang/allie-2.2-data --repo-type dataset --local-dir $ALLIE_DATA
 
-# evaluate: the main test (3 minutes on a GPU), then the table above from the stored scores
+# evaluate: the loss over all time controls, 1.2124 (3 minutes on a GPU), then the first table from the stored scores
 allie-eval --checkpoint allie-2.2
 python -m allie.eval.maia3.positions && python -m allie.eval.maia3.legal
 python -m allie.eval.maia3.numbers numbers.json
@@ -129,7 +129,7 @@ Every step in full: [DETAILS](docs/DETAILS.md#reproducing-allie-22).
 
 ## Changelog
 
-- **Allie 2.2 and 2.2S** (December 2026). Trained from scratch: a third of the blocks, the graph network, built-in mirror symmetry, a better mix of games, and a search trained on human moves. *Didn't work:* dropping the transformer, search inside the network during training, growing a small model into a large one, learning from a game's future.
+- **Allie 2.2 and 2.2S** (December 2026). Trained from scratch: a third of the blocks, the graph network, built-in mirror symmetry, a better mix of games, and a search trained on human moves. *Didn't work:* dropping the transformer, search inside the network during training, growing a small model into a large one, learning from a game's future. The code now runs only Allie 2.2; [2.1 and 2.0](docs/DETAILS.md#download-and-run-allie-21-and-20) run from their own commits.
 - **Allie 2.1** (October 2026). Wider, trained longer. *Didn't work:* its tree search hardly lowered the loss.
 - **Allie 2.0** (October 2026). Mixture of experts, every time control. *Didn't work:* the first full run collapsed onto a few experts; reusing a game up to 16 times led to memorizing.
 - **[Original Allie](https://github.com/ippolito-cmu/allie)** (2024). Blitz only.
