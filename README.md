@@ -22,7 +22,7 @@ We test on 80,000 Lichess blitz positions from July 2026, a month left out of tr
 
 **Loss** is the average negative log-probability, in nats, that a model gave to the move played. Lower is better: 1.162 means that the move played got a probability of 31%, as a geometric mean. **Match** is how often the model's most likely move is the one played. It can't come near 100%, because people play different moves in the same position.
 
-Allie 2.2 does better than Allie 2.1 and Maia-3 by more than the noise ([intervals](docs/DETAILS.md#blitz-benchmark-all-models)). Maia-3 sees no clock and trained only on blitz, up to July 2025. Allie 2.x trained on every time control, up to August 2026.
+Allie 2.2 does better than Allie 2.1 and Maia-3 by more than the noise ([intervals](docs/DETAILS.md#blitz-benchmark-all-models)). Maia-3 sees no clock and trained only on blitz, up to July 2025. Allie 2.x trained on bullet, blitz, rapid and classical, up to August 2026.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/explainers/figures/compute-dark.png">
