@@ -299,7 +299,7 @@ def relaxed(r):
     return fn
 
 
-# ext-v1 source digits: pgnmentor, twic, broadcast; tcec, ccrl
+# ext-v1 source digits: pgnmentor, twic (in 2.0 to 2.2, not in data.external), broadcast; tcec, ccrl
 OTB, ENGINE = (1, 2, 3), (5, 6, 7)
 EXT = (("otb", OTB), ("engine", ENGINE))
 

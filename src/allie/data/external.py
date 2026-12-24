@@ -36,6 +36,7 @@ from allie.data.mix import SHARD_GAMES as SHARD
 ROOT = paths.DATA / "ext-v1"
 RAW, PARTS = ROOT / "raw", ROOT / "parts"
 STRAT = ROOT.parent / "strat-eval-v1/strat.npz"
+# pgnmentor.com refuses a plain client (465)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -46,7 +47,6 @@ TCEC_REPO = "https://github.com/TCEC-Chess/tcecgames"
 # source: (store, bucket code digit, raw globs); order is the dedupe preference
 SOURCES = {
     "broadcast": ("otb", 3, ["broadcast/*.pgn.zst"]),
-    "twic": ("otb", 2, ["twic/zips/*.zip"]),
     "pgnmentor": (
         "otb",
         1,
@@ -116,8 +116,8 @@ STORE_SCHEMA = pa.schema(
 )
 
 
-def get(url, referer=None, **kw):
-    h = HEADERS | ({"Referer": referer} if referer else {})
+def get(url, **kw):
+    h = HEADERS if url.startswith("https://www.pgnmentor.com/") else None
     for k in range(4):
         try:
             r = requests.get(url, headers=h, timeout=120, **kw)
@@ -135,10 +135,6 @@ def urls(src):
             html = get("https://www.pgnmentor.com/files.html").text
             pat = r'href="((?:players|openings)/[^"]+\.zip|events/[^"]+\.pgn)"'
             return ["https://www.pgnmentor.com/" + h for h in dict.fromkeys(re.findall(pat, html))]
-        case "twic":
-            html = get("https://theweekinchess.com/twic").text
-            last = max(map(int, re.findall(r"twic(\d+)g\.zip", html)))
-            return [f"https://theweekinchess.com/zips/twic{n}g.zip" for n in range(920, last + 1)]
         case "broadcast":
             return sorted(get("https://database.lichess.org/broadcast/list.txt").text.split())
         case "ccrl":
@@ -178,7 +174,6 @@ def fetch(a):
     done = {json.loads(l)["url"] for l in man.read_text().splitlines()} if man.exists() else set()
     todo = urls(a.source)
     (RAW / a.source / "urls.txt").write_text("\n".join(todo) + "\n")
-    referer = "https://theweekinchess.com/twic" if a.source == "twic" else None
     with open(man, "a") as log:
         for url in todo:
             if url in done:
@@ -186,7 +181,7 @@ def fetch(a):
             dest = RAW / a.source / url.split("/", 3)[3].removeprefix("broadcast/")
             dest.parent.mkdir(parents=True, exist_ok=True)
             part = dest.with_name(dest.name + ".part")
-            r = get(url, referer, stream=True)
+            r = get(url, stream=True)
             if r.status_code == 200:
                 with open(part, "wb") as f:
                     for b in r.iter_content(1 << 20):
@@ -207,7 +202,7 @@ def extracted(d):
 
 def complete(a):
     missing = {}
-    for src in ("pgnmentor", "twic", "broadcast", "ccrl"):
+    for src in ("pgnmentor", "broadcast", "ccrl"):
         want = set((RAW / src / "urls.txt").read_text().split())
         man = RAW / src / "manifest.jsonl"
         got = {json.loads(l)["url"] for l in man.read_text().splitlines()}
@@ -702,7 +697,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fetch")
-    f.add_argument("source", choices=["pgnmentor", "twic", "broadcast", "tcec", "ccrl"])
+    f.add_argument("source", choices=["pgnmentor", "broadcast", "tcec", "ccrl"])
     f.add_argument("--delay", type=float, default=1.0)
     sub.add_parser("complete")
     sub.add_parser("parse")

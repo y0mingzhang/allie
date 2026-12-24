@@ -224,11 +224,14 @@ Runs and scores go to `results/` in the checkout. Where a step leaves something 
          python -m allie.data.store build --pgn raw/$d.pgn.zst --out $ALLIE_DATA/$m && python -m allie.data.store finalize --out $ALLIE_DATA/$m || break
      fi
    done
-   for s in pgnmentor twic broadcast tcec ccrl; do python -m allie.data.external fetch $s; done
+   for s in pgnmentor broadcast tcec ccrl; do python -m allie.data.external fetch $s; done
    for d in 404 4040; do (cd $ALLIE_DATA/ext-v1/raw/ccrl/$d && 7za x *.7z > extract.log); done      # needs 7-Zip
    python -m allie.data.external parse && python -m allie.data.external finalize
+   sed -i /20xx-twic/d configs/allie-2.2.json configs/allie-2.2-small.json      # The Week in Chess, see below
    ```
-   What's in `raw/` can go once its month is built. The over-the-board and engine games ([TWIC](https://theweekinchess.com/twic), [PGN Mentor](https://www.pgnmentor.com/files.html), [Lichess broadcasts](https://database.lichess.org/#broadcasts), [CCRL](https://computerchess.org.uk), [TCEC](https://github.com/TCEC-Chess/tcecgames)) aren't in our dataset, and each source has its own terms; Lichess broadcasts are CC BY-SA 4.0.
+   What's in `raw/` can go once its month is built. The over-the-board and engine games ([PGN Mentor](https://www.pgnmentor.com/files.html), [Lichess broadcasts](https://database.lichess.org/#broadcasts), [CCRL](https://computerchess.org.uk), [TCEC](https://github.com/TCEC-Chess/tcecgames)) aren't in our dataset, and each source has its own terms; Lichess broadcasts are CC BY-SA 4.0.
+
+   Allie 2.0 to 2.2 also trained on 2.9M games from The Week in Chess, 0.5 to 0.7% of their tokens. It is [for personal use only](https://theweekinchess.com/twic), so we have no downloader for it. The `sed` drops its store, `ext-v1/otb/20xx-twic`, from the configs; the other games keep their proportions and make up the rest. Without the `sed`, training stops at the missing store, as it does at a missing month.
 2. **Train.** `allie-train configs/allie-2.2.json` on 8 GPUs, 22 hours; the same command resumes a run that stopped. [configs/allie-2.2-small.json](../configs/allie-2.2-small.json) (`--nproc 4`) is the small run behind the [training compute](#training-compute-to-reach-allie-21s-loss) figure. To try it on one GPU, on one month (7 GB to download, then 15 minutes):
    ```sh
    m=data-v1-hist2/2017-05; python -m allie.data.fetch ${m#*/} raw/$m
@@ -935,7 +938,7 @@ Set `ALLIE_DATA` to the folder for the game data and test sets. Runs and scores 
    python -m allie.data.fastbuild build --hf raw/2024-01 --out $ALLIE_DATA/data-v1/2024-01
    python -m allie.data.fastbuild finalize --out $ALLIE_DATA/data-v1/2024-01
    ```
-   Over-the-board and engine games go through `python -m allie.data.external`. Allie 2.1's exact data selection is in [configs/allie-2.1.json](../configs/allie-2.1.json).
+   Over-the-board and engine games go through `python -m allie.data.external`. Allie 2.1's exact data selection is in [configs/allie-2.1.json](../configs/allie-2.1.json). Drop The Week in Chess from it, [as for Allie 2.2](#reproducing-allie-22): `sed -i /20xx-twic/d configs/allie-2.1.json`.
 3. **The test set** is `strat-eval-v1` in [allie-2.2-data](https://huggingface.co/datasets/yimingzhang/allie-2.2-data), built by `allie.eval.build`.
 4. **Train.** `allie-train configs/allie-2.1.json --nproc 8` needs eight 48 GB GPUs for about two weeks. It stops every two days; the same command resumes it. The released weights are half the final weights and half their tail average: `python -m allie.experiments.tail_ema blend results/pretrain/allie-2.1/last.pt results/pretrain/allie-2.1/tail-ema-0.08.pt 0.5 results/pretrain/allie-2.1-blend`. Allie 2.0's config is [configs/allie-2.0.json](../configs/allie-2.0.json), and [configs/allie-2.0/anneal.sbatch](../configs/allie-2.0/anneal.sbatch) has its second anneal.
 5. **Evaluate.** `allie-eval --checkpoint results/pretrain/allie-2.1-blend/last.pt` scores the main test set. The blitz comparison has its own scripts in `allie.eval.maia3`.
