@@ -36,18 +36,11 @@ from allie.data.mix import SHARD_GAMES as SHARD
 ROOT = paths.DATA / "ext-v1"
 RAW, PARTS = ROOT / "raw", ROOT / "parts"
 STRAT = ROOT.parent / "strat-eval-v1/strat.npz"
-# pgnmentor.com refuses a plain client (465)
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
 TCEC_REPO = "https://github.com/TCEC-Chess/tcecgames"
 # source: (store, bucket code digit, raw globs); order is the dedupe preference
 SOURCES = {
     "broadcast": ("otb", 3, ["broadcast/*.pgn.zst"]),
-    "pgnmentor": (
+    "pgnmentor": (  # downloaded by hand: the site refuses scripts
         "otb",
         1,
         [
@@ -117,10 +110,9 @@ STORE_SCHEMA = pa.schema(
 
 
 def get(url, **kw):
-    h = HEADERS if url.startswith("https://www.pgnmentor.com/") else None
     for k in range(4):
         try:
-            r = requests.get(url, headers=h, timeout=120, **kw)
+            r = requests.get(url, timeout=120, **kw)
             if r.status_code < 500:
                 break
         except requests.RequestException:
@@ -132,10 +124,6 @@ def get(url, **kw):
 
 def urls(src):
     match src:
-        case "pgnmentor":
-            html = get("https://www.pgnmentor.com/files.html").text
-            pat = r'href="((?:players|openings)/[^"]+\.zip|events/[^"]+\.pgn)"'
-            return ["https://www.pgnmentor.com/" + h for h in dict.fromkeys(re.findall(pat, html))]
         case "broadcast":
             return sorted(get("https://database.lichess.org/broadcast/list.txt").text.split())
         case "ccrl":
@@ -201,7 +189,7 @@ def extracted(d):
 
 def complete(a):
     missing = {}
-    for src in ("pgnmentor", "broadcast", "ccrl"):
+    for src in ("broadcast", "ccrl"):
         want = set((RAW / src / "urls.txt").read_text().split())
         man = RAW / src / "manifest.jsonl"
         got = {json.loads(l)["url"] for l in man.read_text().splitlines()}
@@ -696,7 +684,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fetch")
-    f.add_argument("source", choices=["pgnmentor", "broadcast", "tcec", "ccrl"])
+    f.add_argument("source", choices=["broadcast", "tcec", "ccrl"])
     f.add_argument("--delay", type=float, default=1.0)
     sub.add_parser("complete")
     sub.add_parser("parse")

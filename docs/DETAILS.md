@@ -224,12 +224,15 @@ Runs and scores go to `results/` in the checkout. Where a step leaves something 
          python -m allie.data.store build --pgn raw/$d.pgn.zst --out $ALLIE_DATA/$m && python -m allie.data.store finalize --out $ALLIE_DATA/$m || break
      fi
    done
-   for s in pgnmentor broadcast tcec ccrl; do python -m allie.data.external fetch $s; done
+   for s in broadcast tcec ccrl; do python -m allie.data.external fetch $s; done
    for d in 404 4040; do (cd $ALLIE_DATA/ext-v1/raw/ccrl/$d && 7za x *.7z > extract.log); done      # needs 7-Zip
+   mkdir -p $ALLIE_DATA/ext-v1/raw/pgnmentor/{players,openings,events}      # PGN Mentor's files go here by hand, see below
    python -m allie.data.external parse && python -m allie.data.external finalize
    sed -i /20xx-twic/d configs/allie-2.2.json configs/allie-2.2-small.json      # The Week in Chess, see below
    ```
    What's in `raw/` can go once its month is built. The over-the-board and engine games ([PGN Mentor](https://www.pgnmentor.com/files.html), [Lichess broadcasts](https://database.lichess.org/#broadcasts), [CCRL](https://computerchess.org.uk), [TCEC](https://github.com/TCEC-Chess/tcecgames)) aren't in our dataset, and each source has its own terms; Lichess broadcasts are CC BY-SA 4.0.
+
+   PGN Mentor's site refuses scripts, so download its files in a browser before `parse`, each into the folder of its kind: 250 player and 233 opening zips and 982 event PGNs when we took them, 1.1 GB and 1.3M games. Or do without: `sed -i /20xx-pgnmentor/d` on the same configs.
 
    Allie 2.0 to 2.2 also drew on 2.9M games from The Week in Chess, for 0.5 to 0.7% of their tokens. It is [for personal use only](https://theweekinchess.com/twic), so we have no downloader for it. The `sed` drops its store, `ext-v1/otb/20xx-twic`, from the configs; the other games keep their proportions and make up the rest. Without the `sed`, training stops at the missing store, as it does at a missing month.
 2. **Train.** `allie-train configs/allie-2.2.json` on 8 GPUs, 22 hours; the same command resumes a run that stopped. [configs/allie-2.2-small.json](../configs/allie-2.2-small.json) (`--nproc 4`) is the small run behind the [training compute](#training-compute-to-reach-allie-21s-loss) figure. To try it on one GPU, on one month (7 GB to download, then 15 minutes):
