@@ -122,10 +122,11 @@ def get(url, **kw):
         try:
             r = requests.get(url, headers=h, timeout=120, **kw)
             if r.status_code < 500:
-                return r
+                break
         except requests.RequestException:
             pass
         time.sleep(5 * 2**k)
+    r.raise_for_status()
     return r
 
 
@@ -182,14 +183,12 @@ def fetch(a):
             dest.parent.mkdir(parents=True, exist_ok=True)
             part = dest.with_name(dest.name + ".part")
             r = get(url, stream=True)
-            if r.status_code == 200:
-                with open(part, "wb") as f:
-                    for b in r.iter_content(1 << 20):
-                        f.write(b)
-                part.rename(dest)
+            with open(part, "wb") as f:
+                for b in r.iter_content(1 << 20):
+                    f.write(b)
+            part.rename(dest)
             rec = dict(url=url, file=str(dest.relative_to(RAW)), status=r.status_code)
-            if r.status_code == 200:
-                rec |= dict(bytes=dest.stat().st_size, sha256=sha(dest))
+            rec |= dict(bytes=dest.stat().st_size, sha256=sha(dest))
             log.write(json.dumps(rec) + "\n")
             log.flush()
             time.sleep(a.delay)
